@@ -232,6 +232,5 @@ if (screensInitialised) {
         }
     };
     static M9Mesh mesh(*this);
-    flipctl::meshwork::attachStorage(storage);
     flipctl::update(mesh, objects.main_screen, objects.home_show_qr_panel);
 }

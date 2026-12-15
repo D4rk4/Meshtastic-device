@@ -14,8 +14,7 @@ namespace flipctl::meshwork::wire
 {
 namespace
 {
-constexpr size_t PREFIX = 12, OFFSET = 14, SPAN = MAX_PACKET - OFFSET, META = 23, TAG = 16;
-constexpr uint8_t CREATE = 4, REPLY = 5, HISTORY = 7, ACTIVITY = 12, REPORT = 13;
+constexpr size_t OFFSET = 14, SPAN = MAX_PACKET - OFFSET, META = 23, TAG = 16;
 constexpr uint8_t LITERAL = 128, DEFLATE = 129, SAME = 130, PATCH = 131;
 constexpr size_t MAX_PARTS = (Objects::LIMIT + META + SPAN - 1) / SPAN;
 static_assert(MAX_PARTS == 48);
@@ -90,7 +89,7 @@ struct Objects::Workspace {
         for (auto &e : entries) {
             if (!e.data)
                 continue;
-            const bool same = (op == CREATE || op == REPLY) ? (e.op == op && e.parent == id && !memcmp(e.prompt, prompt, TAG))
+            const bool same = (op == Create || op == Reply) ? (e.op == op && e.parent == id && !memcmp(e.prompt, prompt, TAG))
                                                             : (e.resource == op && e.task == id);
             if (same && (!match || match->revision < e.revision))
                 match = &e;
@@ -109,7 +108,7 @@ struct Objects::Workspace {
     void store(uint32_t task, size_t size)
     {
         auto op = query.bytes[3];
-        auto resource = op == CREATE || op == REPLY ? REPORT : op;
+        auto resource = op == Create || op == Reply ? uint8_t(Report) : op;
         base = nullptr;
         Entry *slot = nullptr;
         for (auto &e : entries) {
@@ -151,7 +150,7 @@ struct Objects::Workspace {
         slot->task = task;
         slot->resource = resource;
         slot->revision = slot->used = ++clock;
-        if (op == CREATE || op == REPLY) {
+        if (op == Create || op == Reply) {
             slot->op = op;
             slot->parent = get32(query.bytes + 12);
             memcpy(slot->prompt, prompt, TAG);
@@ -162,6 +161,11 @@ struct Objects::Workspace {
 Objects::~Objects()
 {
     clear();
+}
+
+size_t Objects::cacheBytes() const
+{
+    return work ? work->bytes : 0;
 }
 
 void Objects::clear()
@@ -186,11 +190,11 @@ void Objects::restart(bool literal)
 
 bool Objects::begin(const Frame &plain, Frame &packet, const Frame *retry)
 {
-    if (plain.size < HEADER || plain.size > HEADER + BLOCK || !token(plain.bytes + 4) || plain.bytes[16])
+    if (plain.size < HEADER || plain.size > HEADER + BLOCK || !validPrefix(plain.bytes, plain.size) || plain.bytes[16])
         return false;
     const auto op = plain.bytes[3];
     const auto id = get32(plain.bytes + 12);
-    if (!id || (op != CREATE && op != REPLY && op != REPORT && op != ACTIVITY && op != HISTORY))
+    if (!id || !isObject(op) || ((op != Create && op != Reply) && plain.size != HEADER))
         return false;
     if (!work) {
         void *mem = reserveBytes(sizeof(Workspace));
@@ -202,12 +206,12 @@ bool Objects::begin(const Frame &plain, Frame &packet, const Frame *retry)
     const size_t n = plain.size - HEADER;
     digest(plain.bytes + HEADER, n, work->prompt);
     auto *base = work->find(op, id);
-    if (!base && op == REPLY)
-        base = work->find(REPORT, id);
+    if (!base && op == Reply)
+        base = work->find(Report, id);
     if (base && (!matches(base->data, base->size, base->tag) || HEADER + TAG + n > MAX_PACKET))
         base = nullptr;
     if (retry) {
-        if (retry->size < HEADER || retry->size > MAX_PACKET || retry->bytes[2] != OBJECT_VERSION ||
+        if (retry->size < HEADER || retry->size > MAX_PACKET || retry->bytes[2] != VERSION ||
             memcmp(plain.bytes + 3, retry->bytes + 3, 13) || (retry->bytes[16] != 0 && retry->bytes[16] != TAG) ||
             retry->size != HEADER + n + retry->bytes[16] || retry->bytes[17] != n ||
             memcmp(plain.bytes + HEADER, retry->bytes + HEADER + retry->bytes[16], n))
@@ -217,7 +221,7 @@ bool Objects::begin(const Frame &plain, Frame &packet, const Frame *retry)
             base = nullptr;
     } else {
         packet = plain;
-        packet.bytes[2] = OBJECT_VERSION;
+        packet.bytes[2] = VERSION;
         packet.bytes[16] = base ? TAG : 0;
         packet.bytes[17] = n;
         if (base) {
@@ -262,7 +266,7 @@ Progress Objects::append(const uint8_t *p, size_t n)
 
 bool Objects::decode()
 {
-    if (length < META || !task() || size() > LIMIT || (work->query.bytes[3] != CREATE && task() != get32(work->query.bytes + 12)))
+    if (length < META || !task() || size() > LIMIT || (work->query.bytes[3] != Create && task() != get32(work->query.bytes + 12)))
         return false;
     const size_t n = size();
     size_t input = length - META;
@@ -333,7 +337,7 @@ void Objects::accept()
     if (!verified)
         return;
     verified = false;
-    if (work->query.bytes[3] == CREATE || work->query.bytes[3] == REPLY)
+    if (work->query.bytes[3] == Create || work->query.bytes[3] == Reply)
         invalidate(task());
     if (size() && state() == 9)
         work->store(task(), size());
@@ -349,7 +353,7 @@ void Objects::invalidate(uint32_t task)
 
 bool Objects::cached(uint8_t op, uint32_t task, std::string &out)
 {
-    if (!work || (op != HISTORY && op != REPORT))
+    if (!work || (op != History && op != Report))
         return false;
     auto *e = work->find(op, task);
     if (!e || !e->current || !matches(e->data, e->size, e->tag))

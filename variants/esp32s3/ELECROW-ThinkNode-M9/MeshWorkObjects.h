@@ -4,8 +4,6 @@
 
 namespace flipctl::meshwork::wire
 {
-constexpr uint8_t OBJECT_VERSION = 3;
-enum Feature : uint8_t { Resources = 1, Commands = 2, Log = 4, Selective = 8 };
 enum class Progress { Ignore, Advanced, Complete, Invalid };
 
 class Objects
@@ -27,6 +25,7 @@ class Objects
     Objects &operator=(const Objects &) = delete;
     ~Objects();
     void clear();
+    size_t cacheBytes() const;
     bool begin(const Frame &plain, Frame &packet, const Frame *retry = nullptr);
     Progress append(const uint8_t *p, size_t size);
     bool repair(Frame &packet, bool selective);

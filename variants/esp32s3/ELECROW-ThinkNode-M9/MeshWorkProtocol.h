@@ -1,44 +1,46 @@
 #pragma once
 #include "MeshWork.h"
 
-namespace flipctl::meshwork::wire
+namespace flipctl::meshwork
 {
-constexpr size_t HEADER = 18, BLOCK = 160, MAX_PACKET = HEADER + 1 + 8 + BLOCK;
-constexpr uint8_t VERSION = 2, RAW = 0, LZ = 1, DRE = 2, MISS = 3, RECEIPT = 4;
-constexpr size_t WINDOW = 8;
-enum class Result { Invalid, Complete, Missing, Repair };
-
-struct Block {
-    uint64_t id = 0;
-    uint8_t size = 0;
-    uint8_t data[BLOCK]{};
+enum Op : uint8_t {
+    Spaces = 1,
+    Tasks,
+    Read,
+    Create,
+    Reply,
+    Stop,
+    History,
+    Approval,
+    Allow,
+    Deny,
+    Approvals,
+    Activity,
+    Report,
+    Overview
 };
 
-struct Store {
-    virtual bool load(uint64_t id, Block &out) = 0;
-    virtual void save(const Block &block) = 0;
-    virtual ~Store() = default;
-};
-
-uint64_t token(const uint8_t *p);
-uint32_t checksum(const uint8_t *data, size_t size);
-
-// One instance per authenticated peer. No dynamic allocation, one in-flight request.
-class Codec
+namespace wire
 {
-    Block sent[WINDOW]{}, received[WINDOW]{};
-    bool confirmed[WINDOW]{};
-    size_t tx = 0, rx = 0;
-    uint64_t receipt = 0, lastRef = 0, lastId = 0;
-    uint8_t lastOp = 0, lastPage = 0;
-    Store *store = nullptr;
-    Block scratch{};
-
-  public:
-    void reset(Store *backend = nullptr);
-    bool encode(const Frame &plain, Frame &packet, bool literal = false);
-    Result decode(const uint8_t *p, size_t size, Frame &plain);
-    // Only after the application has validated the decoded frame.
-    void accept(const Frame &plain, const uint8_t *packet);
+constexpr uint8_t VERSION = 3, CONTROL = 0x90, ERROR_REPLY = 255;
+constexpr size_t PREFIX = 12, HEADER = 18, BLOCK = 160, MAX_PACKET = 187;
+constexpr bool isObject(uint8_t op)
+{
+    return op == Create || op == Reply || op == History || op == Activity || op == Report;
+}
+constexpr bool isList(uint8_t op)
+{
+    return op == Spaces || op == Tasks || op == Approvals;
+}
+bool validPrefix(const uint8_t *data, size_t size);
+bool encodeControl(const Frame &request, Frame &packet);
+struct Control {
+    uint32_t id = 0;
+    uint8_t state = 0, page = 0;
+    bool more = false;
+    const uint8_t *data = nullptr;
+    size_t size = 0;
 };
-} // namespace flipctl::meshwork::wire
+bool decodeControl(const Frame &request, const uint8_t *packet, size_t size, Control &out);
+} // namespace wire
+} // namespace flipctl::meshwork

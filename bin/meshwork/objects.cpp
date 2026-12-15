@@ -38,10 +38,55 @@ static std::vector<Frame> response(const Frame &q, const std::string &text, uint
 
 int main()
 {
+    // A compact control must bind to the request ID, operation and page.
+    Frame req{}, sent{};
+    req.size = HEADER;
+    memcpy(req.bytes, "MW\3", 3);
+    req.bytes[4] = 1;
+    req.bytes[12] = 42;
+    for (uint8_t op = 1; op <= 14; ++op) {
+        req.bytes[3] = op;
+        req.bytes[16] = isList(op) ? 7 : 0;
+        if (isObject(op)) {
+            assert(!encodeControl(req, sent));
+            continue;
+        }
+        assert(encodeControl(req, sent));
+        assert(sent.size == (op == Overview ? 12U : op == Tasks ? 17U : isList(op) ? 13U : 16U));
+        Frame reply = sent;
+        reply.bytes[3] = 0x90 | op;
+        if (op == Overview)
+            reply.size = 16;
+        else if (isList(op)) {
+            reply.bytes[12] = 7;
+            reply.bytes[13] = 1;
+            reply.size = 14;
+        } else {
+            reply.bytes[16] = op == Approval ? 5 : 9;
+            reply.bytes[17] = 'x';
+            reply.size = 18;
+        }
+        Control out;
+        assert(decodeControl(req, reply.bytes, reply.size, out));
+        if (isList(op))
+            assert(out.page == 7 && out.more);
+        if (op == Approval)
+            assert(out.id == 42 && out.state == 5);
+        for (unsigned offset : {2, 3, 7}) {
+            reply.bytes[offset] ^= 1;
+            assert(!decodeControl(req, reply.bytes, reply.size, out));
+            reply.bytes[offset] ^= 1;
+        }
+        if (isList(op) || op == Read || op == Stop) {
+            ++reply.bytes[12];
+            assert(!decodeControl(req, reply.bytes, reply.size, out));
+        }
+    }
+    puts("PASS compact control requests and typed replies, all 14 operations classified");
     Objects receiver;
     Frame p{}, q{}, repair{};
     p.size = HEADER;
-    memcpy(p.bytes, "MW\2", 3);
+    memcpy(p.bytes, "MW\3", 3);
     p.bytes[3] = 13;
     p.bytes[4] = 1;
     p.bytes[12] = 42;

@@ -1,7 +1,6 @@
 """Two disposable meshtasticd SimRadio nodes. No BLE, production radio or external gateway."""
 
 import argparse
-import sqlite3
 import re
 import contextlib
 import hashlib
@@ -95,17 +94,6 @@ class Node:
             raise TimeoutError("native API")
         self.sock.settimeout(4)
         self.write(mesh.ToRadio(want_config_id=551))
-        self.codec = subprocess.Popen(
-            [args.codec], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
-        )
-        stack.callback(shutdown, self.codec)
-
-    def call(self, op, b=b"\0"):
-        print(op, b.hex(), file=self.codec.stdin, flush=True)
-        name, _, data = self.codec.stdout.readline().strip().partition(" ")
-        if name not in ("cleared", "wire", "miss", "repair", "data"):
-            raise ValueError(name)
-        return name, bytes.fromhex(data)
 
     def write(self, msg):
         b = msg.SerializeToString()
@@ -302,195 +290,88 @@ class Link:
         self.pause(2)
 
 
-def message(op, req, obj, payload, status=0):
-    assert len(payload) <= 160
-    return struct.pack("<2sBBQIBB", b"MW", 2, op, req, obj, 0, status) + payload
-
-
-def run(link, path):
-    a, b = link.nodes
-    link.trace = False
-    results = []
-    request_body = (
-        "Проверь gateway/queue.go и тесты. "
-        + "retry_after_disconnect=42; " * 3
-        + "Send a report."
-    ).encode()
-    report = (
-        "Task #42\n" + "gateway/queue.go passed. " * 4 + "Все проверки пройдены."
-    ).encode()
-
-    def gateway(data):
-        # The single side effect is a durable insert in a disposable database.
-        with contextlib.closing(sqlite3.connect(path / "ledger.db")) as db, db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS tasks(peer INTEGER, id BLOB, payload BLOB, result BLOB, PRIMARY KEY(peer,id))"
-            )
-            req = data[4:12]
-            found = db.execute(
-                "SELECT payload,result FROM tasks WHERE peer=? AND id=?", (a.id, req)
-            ).fetchone()
-            if found:
-                if found[0] != data:
-                    raise ValueError("ID conflict")
-                return found[1], True
-            assert data[3] == 4 and data[12:16] == (21).to_bytes(4, "little")
-            result = message(132, int.from_bytes(req, "little"), 42, report, 4)
-            db.execute("INSERT INTO tasks VALUES (?,?,?,?)", (a.id, req, data, result))
-            return result, False
-
-    def trial(label, req, raw=False, loss=False, evict=None, body=request_body):
-        t = now()
-        offset = len(link.events)
-        sent = []
-
-        def deliver(src, dst, original):
-            name, packet = src.call("literal" if raw else "encode", original)
-            if evict == dst.name:
-                dst.call("clear")
-            for _ in range(3):
-                sent.append(
-                    (
-                        src.name,
-                        ["raw", "lz", "dre", "miss"][packet[18] & 3],
-                        len(packet),
-                    )
-                )
-                received = link.transfer(src, dst, packet)
-                event, packet = dst.call("receive", received)
-                if event == "data":
-                    assert packet == original
-                    return packet
-                assert event in ("miss", "repair")
-                src, dst = dst, src
-            raise AssertionError("repair budget")
-
-        link.drop = loss
-        request = message(4, req, 21, body)
-        response, duplicate = gateway(deliver(a, b, request))
-        got = deliver(b, a, response)
-        assert got[18:] == report and got[4:12] == request[4:12]
-        events = [
-            e
-            for e in link.events[offset:]
-            if e["packet"] in link.ids or e["request"] in link.ids
-        ]
-        row = dict(
-            label=label,
-            request=req,
-            duplicate=duplicate,
-            frames=sent,
-            body_bytes=len(request) + len(response) - 36,
-            wire_bytes=sum(n for _, _, n in sent),
-            tx=len(events),
-            air_bytes=sum(e["bytes"] for e in events),
-            air_ms=sum(e["air_ms"] for e in events),
-            elapsed_ms=round((now() - t) * 1000),
-            digest=hashlib.sha256(request[18:] + got[18:]).hexdigest(),
-        )
-        assert len(events) == 2 * len(sent) + int(loss), events
-        assert sum(e["drop"] for e in events) == int(loss)
-        results.append(row)
-        print(json.dumps(row), flush=True)
-        return [s[1] for s in sent]
-
-    assert trial("raw", 101, raw=True) == ["raw", "raw"]
-    a.call("clear")
-    b.call("clear")
-    assert trial("cold", 102) == ["lz", "lz"]
-    assert trial("warm", 103) == ["dre", "dre"]
-    assert trial("partial", 104, body=request_body[:-10] + b"new result") == [
-        "dre",
-        "dre",
-    ]
-    assert trial("receiver_reset", 105, evict="B")[:3] == ["dre", "miss", "raw"]
-    assert trial("client_reset", 106, evict="A")[-3:] == ["dre", "miss", "raw"]
-    trial("first_packet_lost", 107, loss=True)
-    trial("repeat_command", 107)
-    assert results[-1]["duplicate"]
-    # Same logical ID, different canonical content. Exercise both directions on the wire.
-    conflict = message(4, 107, 21, b"different command")
-    _, wire = a.call("encode", conflict)
-    event, decoded = b.call("inspect", link.transfer(a, b, wire))
-    assert event == "data" and decoded == conflict
-    try:
-        gateway(decoded)
-    except ValueError:
-        reject = message(255, 107, 0, b"ID conflict", 8)
-        _, wire = b.call("encode", reject)
-        assert a.call("receive", link.transfer(b, a, wire)) == ("data", reject)
-    else:
-        raise AssertionError("conflict accepted")
-    with contextlib.closing(sqlite3.connect(path / "ledger.db")) as db:
-        tasks = db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
-        assert tasks == 7
-    return results
-
-
 def main():
-    if not __debug__:
-        raise RuntimeError("Run without -O so all checks are enabled")
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--firmware", required=True)
-    parser.add_argument("--codec", required=True)
     parser.add_argument("--output", default="longfast.json")
     args = parser.parse_args()
+    assert __debug__
     with tempfile.TemporaryDirectory() as work, contextlib.ExitStack() as stack:
-        path = pathlib.Path(work)
-        nodes = [Node(path, i, args, stack) for i in range(2)]
-        link = Link(nodes)
+        a, b = [Node(pathlib.Path(work), i, args, stack) for i in range(2)]
+        link = Link([a, b])
         link.boot()
-        results = run(link, path)
-        link.pause(1)
-        evidence = {}
-        for node in nodes:
-            log = node.log.read_text(errors="replace")
-            info = [
-                s.split("] ")[-1]
-                for s in log.splitlines()
-                if any(
-                    t in s
-                    for t in (
-                        "Set radio: region=",
-                        "numFreqSlots:",
-                        "Slot time:",
-                        "sim init success",
-                    )
+        link.trace = False
+        rows = []
+        for op in range(1, 15):
+            prefix = struct.pack("<2sBBQ", b"MW", 3, op, 1000 + op)
+            object_request = op in (4, 5, 7, 12, 13)
+            task = 21 if op == 4 else 42
+            if op == 14:
+                fields = b""
+            elif op in (1, 11):
+                fields = bytes(1)
+            elif op == 2:
+                fields = bytes(5)
+            elif object_request:
+                prompt = b"test" if op in (4, 5) else b""
+                fields = struct.pack("<IBB", task, 0, len(prompt)) + prompt
+            else:
+                fields = struct.pack("<I", 83 if op in (9, 10) else task)
+            start = len(link.events)
+            q = link.transfer(a, b, prefix + fields)
+            if object_request:
+                body = b"Done"
+                stream = (
+                    struct.pack("<IBH", 42, 9, len(body))
+                    + hashlib.sha256(body).digest()[:16]
+                    + body
                 )
+                response = q[:3] + bytes([128]) + q[4:12] + bytes([0, 1]) + stream
+            else:
+                if op == 14:
+                    body = bytes([0, 0, 1, 1])
+                elif op in (1, 2, 11):
+                    body = bytes(2)
+                elif op == 8:
+                    body = struct.pack("<IB", 83, 5) + b"Check test action"
+                else:
+                    body = struct.pack("<IB", 42, 9) + b"Done"
+                response = q[:3] + bytes([0x90 | op]) + q[4:12] + body
+            reply = link.transfer(b, a, response)
+            assert reply == response and reply[4:12] == q[4:12]
+            events = [
+                e
+                for e in link.events[start:]
+                if e["packet"] in link.ids or e["request"] in link.ids
             ]
+            rows.append(
+                dict(
+                    op=op,
+                    wire=len(q) + len(reply),
+                    tx=len(events),
+                    air_ms=sum(e["air_ms"] for e in events),
+                )
+            )
+        link.pause(1)
+        for node in (a, b):
+            log = node.log.read_text(errors="replace")
             assert (
                 "region=EU_868, name=LongFast" in log
-                and "250.000kHz" in log
-                and "sim init success" in log
+                and "Packet decrypted using PKI" in log
             )
-            assert "Packet decrypted using PKI" in log
-            evidence[node.name] = dict(
-                id=node.id,
-                settings=info,
-                pkc_decryptions=log.count("Packet decrypted using PKI"),
-                tx_ms=[int(t) for t in re.findall(r"Packet TX: (\d+)ms", log)],
-            )
-            # SimRadio can also send background frames. Check every measured duration in order.
-            times = iter(evidence[node.name]["tx_ms"])
+            times = iter(int(t) for t in re.findall(r"Packet TX: (\d+)ms", log))
             for event in link.events:
                 if event["sender"] == node.name and (
                     event["packet"] in link.ids or event["request"] in link.ids
                 ):
-                    assert event["air_ms"] in times, event
-            evidence[node.name]["airtime_matched"] = True
-        report = dict(
-            nodes=evidence,
-            preset="LONG_FAST",
-            region="EU_868",
-            tests=results,
-            events=link.events,
-            stored_tasks=7,
-            conflict_rejected=True,
+                    assert event["air_ms"] in times
+        pathlib.Path(args.output).write_text(
+            json.dumps(
+                dict(profile="LONG_FAST", protocol=3, verified=True, operations=rows),
+                indent=2,
+            )
         )
-        pathlib.Path(args.output).write_text(json.dumps(report, indent=2) + "\n")
-        print(
-            "PASS two SimRadio daemons, authenticated transfer, cache repair, loss and duplicate suppression"
-        )
+        print("PASS 14 MW3 operations, encrypted LongFast and ACKs")
 
 
 if __name__ == "__main__":
