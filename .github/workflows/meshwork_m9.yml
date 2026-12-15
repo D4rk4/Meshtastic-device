@@ -1,0 +1,17 @@
+name: MeshWork M9 firmware
+
+on:
+  push:
+    branches: [meshwork]
+    paths:
+      - .github/workflows/meshwork_m9.yml
+
+permissions: read-all
+
+jobs:
+  m9:
+    uses: ./.github/workflows/build_firmware.yml
+    with:
+      version: ${{ github.sha }}
+      platform: esp32s3
+      pio_env: thinknode_m9-flipctl
