@@ -1,0 +1,80 @@
+#pragma once
+
+#include "GeoView.h"
+#include <iterator>
+
+namespace flipctl::geo
+{
+struct Atlas {
+    View view;
+    uint32_t target = 0;
+    bool zoomKeys = false;
+
+    template <class Node> static bool located(const Node &node)
+    {
+        const auto &p = node.position;
+        return node.id && p.hasCoordinates() && valid(p.latitude, p.longitude);
+    }
+
+    template <class Node> bool focus(const Node *node)
+    {
+        if (!node || !located(*node))
+            return false;
+        view.focus(project(node->position.latitude, node->position.longitude));
+        target = node->id;
+        return true;
+    }
+
+    // NodeStore iteration order may change between packets. Cycle by numeric id.
+    template <class Records> bool next(const Records &nodes, uint32_t own)
+    {
+        uint32_t first = 0, after = 0;
+        for (const auto &entry : nodes) {
+            const auto &node = entry.second;
+            if (node.id == own || !located(node))
+                continue;
+            if (!first || node.id < first)
+                first = node.id;
+            if (node.id > target && (!after || node.id < after))
+                after = node.id;
+        }
+        if (!first)
+            return false;
+        return focus(&nodes.find(after ? after : first)->second);
+    }
+
+    template <class Records, class Output> unsigned markers(const Records &nodes, uint32_t own, Output &out) const
+    {
+        unsigned visible = 0;
+        out.count = 0;
+        // Reserve slots for the focused node and self in dense areas. Draw the focus last.
+        auto visibleNode = [&](uint32_t id) {
+            const auto it = nodes.find(id);
+            if (it == nodes.end() || !located(it->second))
+                return false;
+            const auto &p = it->second.position;
+            auto at = view.pixel(project(p.latitude, p.longitude));
+            return at.x >= 0 && at.x < width && at.y >= 0 && at.y < 160;
+        };
+        const unsigned reserved = unsigned(visibleNode(own)) + unsigned(target != own && visibleNode(target));
+        auto add = [&](const auto &node, bool priority) {
+            if (!located(node))
+                return;
+            const auto pos = view.pixel(project(node.position.latitude, node.position.longitude));
+            if (pos.x < 0 || pos.x >= width || pos.y < 0 || pos.y >= 160)
+                return;
+            ++visible;
+            if (out.count < std::size(out.markers) - (priority ? 0 : reserved))
+                out.markers[out.count++] = {pos.x, pos.y, (node.id == own ? 1U : 0U) | (node.id == target ? 2U : 0U)};
+        };
+        for (const auto &entry : nodes)
+            if (entry.first != target && entry.first != own)
+                add(entry.second, false);
+        if (auto it = nodes.find(own); own != target && it != nodes.end())
+            add(it->second, true);
+        if (auto it = nodes.find(target); target && it != nodes.end())
+            add(it->second, true);
+        return visible;
+    }
+};
+} // namespace flipctl::geo

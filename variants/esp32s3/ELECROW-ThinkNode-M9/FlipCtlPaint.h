@@ -154,6 +154,17 @@ class Paint
         lv_draw_image(layer, &d, &area);
     }
 
+#ifdef M9_SLINT
+    void image(const lv_image_dsc_t &src, int y)
+    {
+        const lv_area_t area{origin.x1, origin.y1 + y, origin.x1 + int(src.header.w) - 1, origin.y1 + y + int(src.header.h) - 1};
+        lv_draw_image_dsc_t d;
+        lv_draw_image_dsc_init(&d);
+        d.src = &src;
+        lv_draw_image(layer, &d, &area);
+    }
+#endif
+
     void title(const std::string &name, const std::string &extra)
     {
         box(0, 16, WIDTH, 20, SHADE);

@@ -1,0 +1,145 @@
+#include "../Atlas.h"
+#include "../Display.h"
+#include <cassert>
+#include <cstdio>
+#include <map>
+#include <string>
+
+// Exercise the production screen code without Rust, hardware or a device-ui event loop.
+using namespace flipctl;
+enum class Page { Home, Map, Atlas, Detail };
+enum class Action { Home, Map };
+enum { MAP_KEY = 256, LV_KEY_ENTER, LV_KEY_UP, LV_KEY_DOWN, LV_KEY_LEFT, LV_KEY_RIGHT };
+constexpr int CHANNELS = 8;
+const char *MENU[] = {"MeshWork", "Chats", "Nodes", "Channels", "Map", "Settings"};
+struct Position {
+    int32_t latitude = 0, longitude = 0;
+    unsigned satellites = 0;
+    bool valid = true;
+    bool hasCoordinates() const { return valid; }
+};
+struct NodeRecord {
+    uint32_t id;
+    Position position{};
+    int rssi = -90;
+    uint32_t lastHeard = 0;
+    float snr = 8;
+};
+struct Status {
+    uint32_t own = 1, now = 1000, unread = 2;
+    int zoom = 13;
+    bool gps = true, restored = true, locked = false;
+    const char *role = "Client", *name = "M9", *preset = "LongFast";
+};
+struct Mesh {
+    std::map<uint32_t, NodeRecord> data;
+    Status state;
+    bool allow = true;
+    auto &nodes() { return data; }
+    Status status() { return state; }
+    bool act(Action, uint32_t = 0) { return allow; }
+    const char *channelName(unsigned n) { return n ? nullptr : "Primary"; }
+};
+std::string value(const char *s) { return s; }
+std::string shortName(const NodeRecord &node) { return std::to_string(node.id); }
+std::string distance(const NodeRecord *, const NodeRecord &) { return "2m"; }
+std::string age(uint32_t, uint32_t) { return "Now"; }
+bool online(const NodeRecord &, uint32_t) { return true; }
+namespace meshwork { std::string summary() { return "Ready"; } }
+template <typename... Args> std::string format(const char *pattern, Args... args)
+{
+    char buffer[96];
+    std::snprintf(buffer, sizeof(buffer), pattern, args...);
+    return buffer;
+}
+
+static uint32_t markerCount, focused;
+static std::string legend;
+static int mode;
+static unsigned draws;
+extern "C" void *m9_create() { return &mode; }
+extern "C" bool m9_render(void *, const slint::Frame *f, uint16_t *pixels)
+{
+    pixels[320 * 224 - 1] = 123;
+    mode = f->mode;
+    markerCount = f->count;
+    assert(markerCount <= 32);
+    focused = markerCount ? f->markers[markerCount - 1].flags : 0;
+    if (mode == slint::Dashboard)
+        assert(std::string(f->details[1]) == "2 new" && std::string(f->titles[4]) == "Map");
+    legend = f->name ? f->name : "";
+    return true;
+}
+struct Painter {
+    void image(const lv_image_dsc_t &src, int y)
+    {
+        assert(src.header.stride == 640 && src.data_size == 640 * src.header.h);
+        assert((y == 16 && (src.header.h == 20 || src.header.h == 224)) || (y == 217 && src.header.h == 23));
+        if (y + src.header.h == 240)
+            assert(reinterpret_cast<const uint16_t *>(src.data)[src.header.h * 320 - 1] == 123);
+        ++draws;
+    }
+};
+struct Screen {
+    Mesh mesh;
+    bool zoom = false;
+    uint32_t selectedNode = 0, samples = 1;
+    struct Key { uint32_t code; };
+    struct { Page page = Page::Home; unsigned index = 0; } cursor;
+    std::string notice;
+    const NodeRecord *find(uint32_t id)
+    {
+        auto it = mesh.data.find(id);
+        return it == mesh.data.end() ? nullptr : &it->second;
+    }
+    void push(Page page) { cursor.page = page; }
+    void notify(const char *message) { notice = message; }
+#include "../Screen.inc"
+};
+
+int main()
+{
+    static Screen s;
+    Painter painter;
+    assert(s.renderSlint() && mode == slint::Dashboard);
+    s.display.draw(painter, false);
+    assert(draws == 1);
+    // Opening before GPS lock must recover when the first positions arrive.
+    s.enterAtlas(0);
+    assert(s.renderSlint() && mode == slint::Atlas && markerCount == 0);
+    s.mesh.data.emplace(1, NodeRecord{1});
+    s.mesh.data.emplace(3, NodeRecord{3});
+    s.mesh.data.emplace(2, NodeRecord{2, {0, 0, 0, false}});
+    assert(s.renderSlint() && markerCount == 2 && focused == 3);
+    s.atlasKey({'n'});
+    assert(s.atlas.target == 3);
+    // Do not lose the active marker or local position when the viewport is crowded.
+    for (unsigned i = 4; i <= 50; ++i)
+        s.mesh.data.emplace(i, NodeRecord{i});
+    assert(s.renderSlint() && markerCount == 32 && focused == 2);
+    s.atlasKey({'D'});
+    assert(s.selectedNode == 3 && s.cursor.page == Page::Detail && !s.renderSlint());
+    s.cursor.page = Page::Atlas;
+    s.mesh.data.erase(3);
+    assert(s.renderSlint() && !s.atlas.target);
+    s.atlasKey({'D'});
+    assert(s.cursor.page == Page::Atlas);
+    s.atlasKey({'C'});
+    assert(s.atlas.target == 1);
+    s.atlasKey({LV_KEY_ENTER});
+    s.atlasKey({LV_KEY_UP});
+    assert(s.atlas.view.zoom() == 14);
+    s.atlasKey({'-'});
+    assert(s.atlas.view.zoom() == 13);
+    // Losing storage must not eject the user from the offline position map.
+    s.mesh.allow = false;
+    s.atlasKey({'T'});
+    assert(s.cursor.page == Page::Atlas);
+    s.mesh.allow = true;
+    s.atlasKey({'T'});
+    assert(s.renderSlint() && mode == slint::Tiles && !s.mapNode);
+    s.display.draw(painter, true);
+    assert(draws == 3);
+    s.enterAtlas(4);
+    assert(s.renderSlint() && s.atlas.target == 4);
+}

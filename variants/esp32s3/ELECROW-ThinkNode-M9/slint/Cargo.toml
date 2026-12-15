@@ -1,0 +1,20 @@
+[package]
+name = "m9-slint"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+slint = { version = "=1.17.1", default-features = false, features = ["compat-1-2", "libm", "unsafe-single-threaded", "renderer-software"] }
+
+[build-dependencies]
+slint-build = "=1.17.1"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+codegen-units = 1
+lto = true

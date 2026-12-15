@@ -2,6 +2,10 @@
 #include "FlipCtl.h"
 #include "FlipCtlPaint.h"
 #include "MeshWork.h"
+#ifdef M9_SLINT
+#include "slint/Atlas.h"
+#include "slint/Display.h"
+#endif
 #include "input/DiacriticRotation.h"
 #include <cmath>
 #include <cstdio>
@@ -21,7 +25,7 @@ constexpr uint32_t NO_ID = UINT32_MAX;
 constexpr unsigned CHANNELS = 8;
 constexpr size_t MAX_BYTES = 220;
 constexpr unsigned VISIBLE = 5;
-enum class Page { Home, Nodes, Filters, Detail, Channels, Chats, Chat, Quick, Map, Work, Settings, Tools, Reader };
+enum class Page { Home, Nodes, Filters, Detail, Channels, Chats, Chat, Quick, Map, Work, Settings, Tools, Reader, Atlas };
 enum class Filter { All, Online, Direct, Location, Key };
 
 const char *const FILTERS[] = {"All nodes", "Online", "Direct", "Has position", "Has public key"};
@@ -261,6 +265,9 @@ class Screen
         }
         unsigned n = count();
         cursor.index = n ? std::min(cursor.index, n - 1) : 0;
+#ifdef M9_SLINT
+        rendered = !lv_obj_is_hidden(root) && renderSlint();
+#endif
         lv_obj_invalidate(root);
         lastUpdate = lv_tick_get();
     }
@@ -394,8 +401,15 @@ class Screen
         }
     }
 
+#ifdef M9_SLINT
+#include "slint/Screen.inc"
+#endif
+
     void openMap(uint32_t id = 0)
     {
+#ifdef M9_SLINT
+        mapNode = id;
+#endif
         if (mesh.act(Action::Map, id))
             push(Page::Map);
         else
@@ -404,6 +418,10 @@ class Screen
 
     void mapKey(Key key)
     {
+#ifdef M9_SLINT
+        if (key.code == 't' || key.code == 'T')
+            return enterAtlas(mapNode);
+#endif
         if (key.code == MAP_KEY || (key.code == LV_KEY_ENTER && key.held)) {
             mesh.act(Action::MapOptions);
             return;
@@ -552,6 +570,12 @@ class Screen
             insertAfterOpen = true;
             return push(mesh.chatCount() ? Page::Chats : Page::Channels);
         }
+#ifdef M9_SLINT
+        if (page == Page::Atlas)
+            return atlasKey(key);
+        if (page == Page::Home && (code == 'm' || code == 'M'))
+            return enterAtlas(0);
+#endif
         if (page == Page::Map)
             return mapKey(key);
         if (code == MAP_KEY) {
@@ -596,6 +620,7 @@ class Screen
     }
 
     void draw(Paint &p);
+    void drawLegacy(Paint &p, const Status &s);
     void dashboard(Paint &p, const Status &s);
     void list(Paint &p, const Status &s);
     void detail(Paint &p, const Status &s);
@@ -760,6 +785,32 @@ void Screen::draw(Paint &p)
         p.icon(icons::BoltOutline, 302, 3);
         p.icon(icons::Bolt, 302, 3, false, AMBER);
     }
+#ifdef M9_SLINT
+    if (rendered && (cursor.page == Page::Home || cursor.page == Page::Map || cursor.page == Page::Atlas)) {
+        display.draw(p, cursor.page == Page::Map);
+        if (cursor.page == Page::Home) {
+            for (unsigned i = 0; i < std::size(ICONS); ++i) {
+                const auto strip = ICONS[i];
+                if (!strip.empty())
+                    p.icon(strip, 11 + (14 - int(strip.front().header.w)) / 2,
+                           71 + i * 24 + (24 - int(strip.front().header.h)) / 2, i == cursor.index,
+                           i == cursor.index ? AMBER : INK);
+            }
+        }
+    } else {
+        drawLegacy(p, s);
+    }
+#else
+    drawLegacy(p, s);
+#endif
+    if (notice) {
+        p.box(14, 182, 292, 33, INK, 4);
+        p.text(18, 190, 284, notice, 14, AMBER, LV_TEXT_ALIGN_CENTER);
+    }
+}
+
+void Screen::drawLegacy(Paint &p, const Status &s)
+{
     switch (cursor.page) {
     case Page::Work:
         meshwork::draw(p);
@@ -779,6 +830,13 @@ void Screen::draw(Paint &p)
             p.text(12, 42, 296, pages[readPage], 14, INK, LV_TEXT_ALIGN_LEFT, 168);
         p.footer("Back", "Prev", "Next", "Close");
         break;
+#ifdef M9_SLINT
+    case Page::Atlas:
+        p.title("Map / Nodes", "Offline");
+        p.text(12, 86, 296, "Map unavailable. Esc to return.", 14);
+        p.footer("Back", "", "", "T Tiles");
+        break;
+#endif
     case Page::Map:
         p.title("Map", format("Z%d / %s", s.zoom, zoom ? "Zoom" : "Pan"));
         p.footer("Back", "C Center", "Map opts", zoom ? "Pan" : "Zoom");
@@ -786,10 +844,6 @@ void Screen::draw(Paint &p)
     default:
         list(p, s);
         break;
-    }
-    if (notice) {
-        p.box(14, 182, 292, 33, INK, 4);
-        p.text(18, 190, 284, notice, 14, AMBER, LV_TEXT_ALIGN_CENTER);
     }
 }
 

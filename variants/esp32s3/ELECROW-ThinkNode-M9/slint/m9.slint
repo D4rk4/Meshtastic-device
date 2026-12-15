@@ -1,0 +1,110 @@
+import { FlipperTheme } from "@theme";
+import { SelectorFrame, SoftButton } from "frame.slint";
+import "Busy9px-FlipCTL.ttf";
+import "Born2bSportyV2-FlipCTL.ttf";
+
+export struct MapPin { px: int, py: int, own: bool, active: bool }
+export struct MenuEntry { title: string, detail: string }
+
+component Caption inherits Text {
+    font-size: 16px;
+    font-family: "Busy9px";
+    color: FlipperTheme.black;
+    vertical-alignment: center;
+    overflow: elide;
+    wrap: no-wrap;
+}
+
+component MeshMap inherits Rectangle {
+    in property <[MapPin]> pins;
+    in property <int> grid-x;
+    in property <int> grid-y;
+    in property <string> legend;
+    in property <string> scale;
+    clip: true;
+    background: FlipperTheme.white;
+    for k in [0,1,2,3,4,5,6,7,8,9]: Rectangle {
+        x: (root.grid-x + k * 32) * 1px; y: 0;
+        width: 1px; height: parent.height; background: #e37400;
+    }
+    for k in [0,1,2,3,4,5]: Rectangle {
+        x: 0; y: (root.grid-y + k * 32) * 1px;
+        height: 1px; width: parent.width; background: #e37400;
+    }
+    Rectangle { x: 151px; y: 90px; width: 19px; height: 1px; background: #934600; }
+    Rectangle { x: 160px; y: 81px; width: 1px; height: 19px; background: #934600; }
+    for pin in root.pins: Rectangle {
+        x: pin.px * 1px - 4px; y: pin.py * 1px - 4px;
+        width: 9px; height: 9px;
+        border-width: 2px; border-color: FlipperTheme.black;
+        background: pin.own ? FlipperTheme.white : FlipperTheme.black;
+        if pin.active: SelectorFrame {
+            x: -4px; y: -4px; frame-w: 17px; frame-h: 17px;
+            shadow: false; filled: false;
+        }
+    }
+    Caption {
+        x: 6px; y: 2px; width: 28px; height: 16px;
+        text: "N ^"; font-family: "Born2bSportyV2";
+    }
+    Rectangle {
+        x: 0; y: 160px; width: 320px; height: 21px;
+        background: FlipperTheme.black;
+        Caption { x: 5px; width: 228px; height: 21px; text: root.legend; color: FlipperTheme.white; }
+        Caption { x: 235px; width: 80px; height: 21px; horizontal-alignment: right;
+                  text: root.scale; color: FlipperTheme.white; }
+        Rectangle { x: 283px; y: 18px; width: 32px; height: 1px; background: FlipperTheme.white; }
+    }
+}
+
+// The system status strip occupies the first 16 lines of the LCD.
+export component M9Window inherits Window {
+    width: 320px; height: 224px; background: FlipperTheme.white;
+    default-font-family: "Busy9px";
+    default-font-size: 16px;
+    in property <int> mode;
+    in property <int> selected;
+    in property <string> heading;
+    in property <string> extra;
+    in property <string> name;
+    in property <string> radio;
+    in property <[MenuEntry]> items;
+    in property <[string]> buttons;
+    in property <[MapPin]> markers;
+    in property <int> grid-x;
+    in property <int> grid-y;
+
+    Rectangle {
+        x: 0; y: 0; width: 320px; height: 20px; background: #e57500;
+        Caption { x: 5px; width: 180px; height: 20px; text: root.heading; font-family: "Born2bSportyV2"; }
+        Caption { x: 188px; width: 126px; height: 20px; horizontal-alignment: right; text: root.extra; }
+    }
+    if root.mode == 0: Rectangle {
+        x: 0; y: 20px; width: 320px; height: 181px;
+        Caption { x: 10px; y: 0; width: 300px; height: 19px; text: root.name; font-family: "Born2bSportyV2"; }
+        Caption { x: 10px; y: 18px; width: 300px; height: 16px; text: root.radio; color: #4e2900; }
+        for item[i] in root.items: Rectangle {
+            x: 4px; y: 35px + i * 24px; height: 24px; width: 312px;
+            property <bool> current: i == root.selected;
+            if current: SelectorFrame {
+                x: 0; y: 0; frame-w: 311px; frame-h: 23px; filled: true;
+            }
+            if !current: Rectangle { x: 5px; y: 23px; height: 1px; width: 302px; background: #c56300; }
+            Caption { x: 29px; width: 132px; height: 23px; text: item.title;
+                      font-family: parent.current ? "Born2bSportyV2" : "Busy9px";
+                      color: parent.current ? FlipperTheme.white : FlipperTheme.black; }
+            Caption { x: 162px; width: 139px; height: 23px; horizontal-alignment: right;
+                      text: item.detail; color: parent.current ? FlipperTheme.white : FlipperTheme.black; }
+        }
+    }
+    // Mode 1 leaves the middle band to the SD/PMTiles renderer.
+    if root.mode == 2: MeshMap {
+        x: 0; y: 20px; width: 320px; height: 181px;
+        pins: root.markers; grid-x: root.grid-x; grid-y: root.grid-y;
+        legend: root.name; scale: root.radio;
+    }
+    for caption[i] in root.buttons: SoftButton {
+        x: i * 81px; y: 210px; width: 77px; label: caption;
+        flush-left: i == 0; flush-right: i == 3;
+    }
+}

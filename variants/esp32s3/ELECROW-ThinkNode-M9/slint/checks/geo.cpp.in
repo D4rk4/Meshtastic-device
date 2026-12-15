@@ -1,0 +1,36 @@
+#include "../GeoView.h"
+#include <cassert>
+
+using namespace flipctl::geo;
+
+int main()
+{
+    // At a tile seam a nearby peer across the date line must stay in the viewport.
+    View v;
+    assert(!v.ready());
+    v.focus(project(0, 1799990000));
+    const auto peer = project(0, -1799990000);
+    assert(v.pixel(peer).x == 172);
+    assert(v.pixel(peer).y == 90);
+    v.pan(32, -32);
+    assert(v.pixel(peer).x == 140 && v.pixel(peer).y == 122);
+    // A zoom step must double projected separation without changing the map center.
+    v.focus(project(0, 0));
+    v.setZoom(12);
+    auto p = project(10000000, 10000000);
+    auto a = v.pixel(p);
+    v.setZoom(13);
+    auto b = v.pixel(p);
+    assert(a.y < 90 && b.x > a.x && std::abs((b.x - 160) - 2 * (a.x - 160)) <= 1);
+    assert(std::abs(v.metersPerPixel() - 19.109) < 0.001);
+    // Invalid coordinates must not get folded into seemingly valid markers at extreme zoom.
+    assert(valid(900000000, 1800000000) && !valid(-900000001, 0) && !valid(0, 1800000001));
+    v.setZoom(999);
+    assert(v.zoom() == 19);
+    v.focus(project(900000000, 0));
+    v.pan(0, -100);
+    assert(v.pixel(project(900000000, 0)).y == 90);
+    assert(v.metersPerPixel() > 0 && v.gridX() >= 0 && v.gridY() < 32);
+    v.setZoom(-1);
+    assert(v.zoom() == 1);
+}
