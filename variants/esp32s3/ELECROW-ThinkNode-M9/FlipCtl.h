@@ -1,0 +1,69 @@
+#pragma once
+
+#include "FlipCtlInput.h"
+#include "graphics/common/ChatHistory.h"
+#include <array>
+
+namespace flipctl
+{
+enum class Panel { Home, Chat, Map, Dialog, Tool, Controller, Native };
+enum class Action {
+    Home,
+    Chat,
+    Map,
+    PanUp,
+    PanDown,
+    PanLeft,
+    PanRight,
+    ZoomIn,
+    ZoomOut,
+    Center,
+    MapOptions,
+    Brightness,
+    Timeout,
+    Alert,
+    Role,
+    Settings,
+    Detector,
+    Scanner,
+    Route,
+    Statistics,
+    Packets,
+    Classic
+};
+
+struct Status {
+    const char *region;
+    const char *preset;
+    const char *role;
+    const char *battery;
+    const char *name;
+    uint32_t own;
+    uint32_t now;
+    uint32_t unread;
+    int brightness;
+    int timeout;
+    int zoom;
+    bool gps;
+    bool alerts;
+    bool tx;
+    bool locked;
+    bool restored;
+};
+
+struct Mesh {
+    virtual Status status() const = 0;
+    virtual Panel panel() const = 0;
+    virtual const NodeStore::Records &nodes() const = 0;
+    virtual const char *channelName(uint32_t id) const = 0;
+    virtual uint32_t chatId() const = 0;
+    virtual unsigned chatCount() const = 0;
+    virtual uint32_t chatAt(unsigned index) const = 0;
+    virtual const ChatHistory *history(uint32_t id) const = 0;
+    virtual const char *reply(unsigned index) const = 0;
+    virtual lv_obj_t *input() const = 0;
+    virtual bool act(Action action, uint32_t id = 0) = 0;
+};
+
+void update(Mesh &mesh, lv_obj_t *screen, lv_obj_t *firstDialog);
+} // namespace flipctl
