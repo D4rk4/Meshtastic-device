@@ -5,8 +5,11 @@
 #include <cstring>
 #include <string>
 
+extern "C" const lv_font_t flipctl_button_font;
+
 namespace flipctl
 {
+constexpr int BUTTON_FONT = 13;
 constexpr uint32_t AMBER = 0xff8200;
 constexpr uint32_t INK = 0x0c0803;
 constexpr uint32_t SHADE = 0xe57500;
@@ -18,6 +21,8 @@ constexpr int HEIGHT = 240;
 inline const lv_font_t *font(int size)
 {
     switch (size) {
+    case BUTTON_FONT:
+        return &flipctl_button_font;
     case 20:
         return &ui_font_montserrat_20;
     case 16:
@@ -249,7 +254,7 @@ class Paint
         box(0, 217, WIDTH, 23, AMBER);
         for (int i = 0; i < 4; ++i) {
             box(i * 80 + 1, 219, 79, 25, INK, 4, 1);
-            text(i * 80 + 3, 222, 75, cells[i], 12, INK, LV_TEXT_ALIGN_CENTER);
+            text(i * 80 + 3, 222, 75, cells[i], BUTTON_FONT, INK, LV_TEXT_ALIGN_CENTER);
         }
     }
 };
