@@ -13,6 +13,15 @@ Import("env")
 variant = Path(env.subst("$PROJECT_DIR")) / "variants/esp32s3/ELECROW-ThinkNode-M9"
 staging = Path(env.subst("$BUILD_DIR")) / "flipctl"
 hooks = {
+    "graphics/common/ViewController.cpp": (
+        "    switch (p.decoded.portnum) {",
+        """    if (p.decoded.portnum == meshtastic_PortNum_PRIVATE_APP && p.decoded.payload.size >= 3 &&
+        p.decoded.payload.bytes[0] == 'M' && p.decoded.payload.bytes[1] == 'W' && p.decoded.payload.bytes[2] == 1) {
+        flipctl::meshwork::receive(p.from, p.to, p.pki_encrypted, p.decoded.payload.bytes, p.decoded.payload.size);
+        return true;
+    }
+    switch (p.decoded.portnum) {""",
+    ),
     "graphics/TFT/TFTView_320x240.cpp": (
         "    MeshtasticView::task_handler();",
         '    MeshtasticView::task_handler();\n    #include "FlipCtlBindings.inc"',
@@ -63,7 +72,32 @@ def with_hooks(build_env, node):
         if code.count(anchor) != 1:
             raise RuntimeError(f"Review the M9 device-ui integration for {name}")
         code = code.replace(anchor, replacement)
-        if name.endswith("TFTView_320x240.cpp"):
+        if name.endswith("ViewController.cpp"):
+            start = "        // executed every 10s:"
+            ack = "                const bool acknowledged = p.from != myNodeNum;"
+            if code.count(start) != 1 or code.count(ack) != 1:
+                raise RuntimeError("Review the M9 transport hooks")
+            code = (
+                '#include "MeshWork.h"\n'
+                + code.replace(
+                    start,
+                    """        if (const auto *frame = flipctl::meshwork::take()) {
+            uint8_t payload[meshtastic_Constants_DATA_PAYLOAD_LEN]{};
+            static_assert(sizeof(payload) >= sizeof(frame->bytes));
+            memcpy(payload, frame->bytes, frame->size);
+            if (!client->isConnected() ||
+                !send(frame->destination, 0, 0, frame->packetId, meshtastic_PortNum_PRIVATE_APP,
+                      false, true, payload, frame->size))
+                flipctl::meshwork::delivery(myNodeNum, frame->packetId, true);
+        }
+""" + start,
+                ).replace(
+                    ack,
+                    ack
+                    + "\n                flipctl::meshwork::delivery(p.from, p.decoded.request_id, failed);",
+                )
+            )
+        elif name.endswith("TFTView_320x240.cpp"):
             code = '#include "FlipCtl.h"\n' + code
         elif name.endswith("I2CKeyboardInputDriver.cpp"):
             code = '#include "FlipCtlInput.h"\n' + code

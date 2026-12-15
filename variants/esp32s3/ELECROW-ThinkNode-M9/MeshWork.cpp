@@ -1,0 +1,1097 @@
+#ifdef M9_FLIPCTL_FOCUS
+#include "MeshWork.h"
+#include "FlipCtl.h"
+#include "FlipCtlPaint.h"
+#include "input/DiacriticRotation.h"
+#include <cstdio>
+#include <vector>
+#if defined(ARDUINO_ARCH_ESP32) || defined(ESP32) || defined(ARCH_ESP32)
+#include <Preferences.h>
+#include <esp_random.h>
+#else
+#include <random>
+#endif
+
+namespace flipctl::meshwork
+{
+namespace
+{
+constexpr size_t HEADER = 18, MAX_TEXT = 160;
+constexpr uint32_t TIMEOUT_MS = 45000;
+enum Op : uint8_t {
+    Spaces = 1,
+    Tasks,
+    Read,
+    Create,
+    Reply,
+    Stop,
+    History,
+    Approval,
+    Allow,
+    Deny,
+    Approvals,
+    Activity,
+    Report,
+    Overview
+};
+enum class View { Main, Nodes, Pair, List, Compose, Wait, Error, Detail, Review, Confirm, Gateway, Reader, Result, Outbox };
+struct Item {
+    uint32_t id;
+    std::string name;
+    uint8_t state = 0;
+    std::string subtitle{};
+};
+constexpr const char *STATES[] = {"",       "Idle",    "Running",  "Error", "Accepted", "Review",
+                                  "On Mac", "Unknown", "Rejected", "Done",  "Stopped"};
+constexpr const char *MENUS[] = {"Approvals", "Tasks", "New task", "Projects", "Link and queue"};
+constexpr Icon ICONS[] = {icons::Key, icons::Chat, icons::Tool, icons::Network, icons::Node};
+struct Pending {
+    Frame frame;
+    std::string title;
+};
+struct Client {
+    Frame frame;
+    uint32_t own = 0, gateway = 0, keyHash = 0, started = 0;
+    uint32_t task = 0, approval = 0;
+    View view = View::Main;
+    Op op = Tasks;
+    unsigned index = 0, line = 0;
+    uint8_t page = 0, state = 0;
+    bool queued = false, delivered = false, failed = false, more = false, yes = false;
+    bool demo = false;
+    bool initialized = false, russian = false, creating = false, haveStats = false, online = false, tx = false;
+    uint8_t counts[4]{};
+    uint32_t lastSeen = 0;
+    uint32_t project = 0;
+    std::string preset;
+    Item session{};
+    std::vector<Item> projects;
+    std::vector<Pending> outbox;
+    int sending = -1;
+    Op listOp = Tasks;
+    uint8_t listPage = 0;
+    unsigned listIndex = 0;
+    bool listMore = false;
+    std::string detail;
+    uint8_t taskState = 0;
+    std::vector<Item> savedRows;
+    uint32_t selectedHash = 0;
+    std::vector<Item> rows, drafts;
+    Item target{};
+    std::string body, error;
+} c;
+
+uint32_t randomId()
+{
+#if defined(ARDUINO_ARCH_ESP32) || defined(ESP32) || defined(ARCH_ESP32)
+    return esp_random() | 1U;
+#else
+    return std::random_device{}() | 1U;
+#endif
+}
+
+std::string nodeId(uint32_t id)
+{
+    char text[12];
+    snprintf(text, sizeof(text), "!%08x", static_cast<unsigned>(id));
+    return text;
+}
+
+uint32_t read32(const uint8_t *p)
+{
+    return p[0] | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+void write32(uint8_t *p, uint32_t value)
+{
+    for (unsigned i = 0; i < 4; i++)
+        p[i] = value >> (8 * i);
+}
+
+bool validText(const uint8_t *p, size_t size)
+{
+    for (size_t i = 0; i < size;) {
+        const uint8_t first = p[i++];
+        if (first < 128) {
+            if ((first < 32 && first != '\n') || first == 127)
+                return false;
+            continue;
+        }
+        if (first < 194 || first > 244)
+            return false;
+        int n = first < 224 ? 1 : first < 240 ? 2 : 3;
+        if (i + n > size || (first == 224 && p[i] < 160) || (first == 237 && p[i] >= 160) || (first == 240 && p[i] < 144) ||
+            (first == 244 && p[i] >= 144))
+            return false;
+        while (n--)
+            if ((p[i++] & 192) != 128)
+                return false;
+    }
+    return true;
+}
+
+void show(View view)
+{
+    c.view = view;
+    c.line = c.index = 0;
+    c.yes = false;
+}
+
+void fail(const char *error)
+{
+    show(View::Error);
+    c.error = error;
+}
+
+bool expired()
+{
+    return c.failed || lv_tick_elaps(c.started) >= TIMEOUT_MS;
+}
+
+bool valid(const NodeRecord &node)
+{
+    return node.id > 3 && node.id < UINT32_MAX - 1 && node.id != c.own && node.hasKey && !node.hasBadKey && !node.unmessagable &&
+           node.user.publicKeySize == 32;
+}
+
+uint32_t fingerprint(Mesh &mesh, uint32_t id)
+{
+    auto it = mesh.nodes().find(id);
+    return it != mesh.nodes().end() && valid(it->second) ? it->second.user.publicKeyHash : 0;
+}
+
+void choose(Mesh &mesh)
+{
+    show(View::Nodes);
+    c.rows.clear();
+    for (auto &[id, node] : mesh.nodes())
+        if (valid(node))
+            c.rows.push_back({id, node.user.long_name});
+    std::sort(c.rows.begin(), c.rows.end(), [](auto &a, auto &b) { return a.id < b.id; });
+}
+
+std::string &draft()
+{
+    for (auto &item : c.drafts)
+        if (item.id == c.target.id && item.state == uint8_t(c.task != 0))
+            return item.name;
+    if (c.drafts.size() == 8)
+        c.drafts.erase(c.drafts.begin());
+    c.drafts.push_back({c.target.id, {}, uint8_t(c.task != 0)});
+    return c.drafts.back().name;
+}
+
+bool connected()
+{
+    return c.online && (c.demo || lv_tick_elaps(c.lastSeen) < 120000);
+}
+
+void previewRequest();
+
+void transmit(Mesh &mesh)
+{
+    if (c.demo)
+        return previewRequest();
+    if (!mesh.status().tx || mesh.status().locked || !c.keyHash || fingerprint(mesh, c.gateway) != c.keyHash)
+        return fail("Check TX and gateway key");
+    c.frame.packetId = randomId();
+    c.frame.destination = c.gateway;
+    c.started = lv_tick_get();
+    c.delivered = c.failed = false;
+    c.queued = true;
+    show(View::Wait);
+}
+
+void request(Mesh &mesh, Op op, uint32_t id = 0, uint8_t page = 0, const std::string &text = {})
+{
+    if (text.size() > MAX_TEXT)
+        return fail("Prompt too long");
+    c.op = op;
+    c.frame = {};
+    auto p = c.frame.bytes;
+    p[0] = 'M';
+    p[1] = 'W';
+    p[2] = 1;
+    p[3] = op;
+    write32(p + 4, randomId());
+    write32(p + 8, randomId());
+    write32(p + 12, id);
+    p[16] = page;
+    memcpy(p + HEADER, text.data(), text.size());
+    c.frame.size = HEADER + text.size();
+    c.sending = -1;
+    if (op == Create || op == Reply) {
+        if (c.outbox.size() >= 5)
+            return fail("Queue full. Open Link and queue.");
+        c.sending = c.outbox.size();
+        c.outbox.push_back({c.frame, c.target.name});
+        draft().clear();
+        if ((!c.demo && !mesh.status().tx) || !connected()) {
+            show(View::Outbox);
+            return;
+        }
+    }
+    transmit(mesh);
+}
+
+void selectTask()
+{
+    show(View::Detail);
+    c.body = c.detail;
+    c.state = c.taskState;
+    c.page = 0;
+    c.more = false;
+}
+
+void restoreList()
+{
+    if (c.savedRows.empty())
+        return show(View::Main);
+    show(View::List);
+    c.rows = c.savedRows;
+    c.op = c.listOp;
+    c.page = c.listPage;
+    c.index = c.listIndex;
+    c.more = c.listMore;
+}
+
+void compose(const Item &item, bool reply)
+{
+    c.target = item;
+    if (!reply)
+        c.task = 0;
+    show(View::Compose);
+    draft();
+}
+
+void newTask(Mesh &mesh)
+{
+    c.creating = true;
+    if (!c.projects.empty())
+        compose(c.projects.front(), false);
+    else
+        request(mesh, Spaces);
+}
+
+// The preview owns a separate model. It must never enter the transport or persist a gateway.
+Client live;
+struct Sample {
+    uint32_t id, project;
+    uint8_t state;
+    std::string title, prompt, answer;
+};
+std::vector<Sample> samples;
+constexpr const char *PROJECTS[] = {"Meshwork", "M9 UI", "Field network", "Notes"};
+
+void previewStats()
+{
+    c.haveStats = true;
+    c.counts[0] = c.counts[1] = 0;
+    for (const auto &item : samples) {
+        c.counts[0] += item.state == 5;
+        c.counts[1] += item.state == 2;
+    }
+    c.counts[2] = samples.size();
+    c.counts[3] = 4;
+}
+
+void previewStart()
+{
+    live = std::move(c);
+    c = Client{};
+    c.demo = true;
+    c.tx = c.online = true;
+    c.gateway = 11;
+    c.preset = "LongFast";
+    samples = {
+        {42, 1, 5, "Retry after disconnect", "Check retries after a disconnect.",
+         "Found a duplicate start. I can fix one file and run the tests."},
+        {41, 2, 2, "Cyrillic menu", "Check the M9 labels.", "Testing line breaks and font fallback."},
+        {40, 1, 9, "Gateway tests", "Run the gateway tests.", "All 18 tests passed. No missing fragments or repeated commands."},
+        {39, 3, 9, "Node report", "Summarize the field network.", "Four nodes heard within the last hour."},
+        {38, 4, 9, "Field notes", "Review my notes.", "Three entries are ready."}};
+    previewStats();
+}
+
+void previewRequest()
+{
+    auto id = read32(c.frame.bytes + 12);
+    c.page = c.frame.bytes[16];
+    c.more = false;
+    if (!c.online)
+        return fail("Demo offline. Reconnect in Link and queue.");
+    if (c.op == Overview) {
+        previewStats();
+        return show(View::Main);
+    }
+    if (c.op == Spaces) {
+        c.projects.clear();
+        constexpr const char *hosts[] = {"Code / Mac", "Code / Mac", "Code / SSH", "Cowork / Mac"};
+        for (unsigned i = 0; i < 4; i++)
+            c.projects.push_back({i + 1, PROJECTS[i], 0, hosts[i]});
+        c.rows = c.projects;
+        if (c.creating) {
+            c.creating = false;
+            return compose(c.rows.front(), false);
+        }
+        return show(View::List);
+    }
+    if (c.op == Tasks || c.op == Approvals) {
+        c.rows.clear();
+        int skip = c.page * 4;
+        for (auto &s : samples) {
+            if ((c.op == Approvals && s.state != 5) || (c.op == Tasks && id && s.project != id))
+                continue;
+            if (skip-- > 0)
+                continue;
+            if (c.rows.size() == 4) {
+                c.more = true;
+                break;
+            }
+            c.rows.push_back({s.id, s.title, s.state, "#" + std::to_string(s.id) + " / " + PROJECTS[s.project - 1]});
+        }
+        return show(View::List);
+    }
+    if (c.op == Create || c.op == Reply) {
+        std::string text(reinterpret_cast<const char *>(c.frame.bytes + HEADER), c.frame.size - HEADER);
+        if (c.op == Create) {
+            if (samples.size() >= 12)
+                samples.pop_back();
+            samples.insert(samples.begin(), Sample{samples.front().id + 1, id, 2, "New task", text,
+                                                   "Demo task accepted. Refresh for the result."});
+            id = samples.front().id;
+            c.savedRows.clear();
+        }
+        c.outbox.erase(c.outbox.begin() + c.sending);
+        c.sending = -1;
+    }
+    for (auto &s : samples) {
+        if (s.id != id)
+            continue;
+        c.task = s.id;
+        c.session = {s.id, s.title, s.state, "#" + std::to_string(s.id) + " / " + PROJECTS[s.project - 1]};
+        if (c.op == Approval && s.state == 5) {
+            c.approval = id;
+            c.body = "Allow this file change?\nMeshwork / Claude Code\ngateway/queue.go   +12  -3\nCheck the command ID before "
+                     "starting. Run the queue tests.";
+            return show(View::Review);
+        }
+        if (c.op == History || c.op == Activity || c.op == Report) {
+            if (c.op == History)
+                c.body = "YOU\n" + s.prompt + "\n\nASSISTANT\n" + s.answer;
+            if (c.op == Activity)
+                c.body = std::string("Queued on M9\nRadio delivery confirmed\nGateway accepted task\n") + STATES[s.state];
+            if (c.op == Report) {
+                c.body = c.page ? "Full demo result\n" + s.answer + "\nNo further activity." : s.answer;
+                c.more = !c.page;
+            }
+            return show(c.op == Report ? View::Result : View::Reader);
+        }
+        if (c.op == Deny || c.op == Stop) {
+            s.state = 10;
+            s.answer = c.op == Stop ? "Task stopped." : "Permission denied. No change applied.";
+        } else if (c.op == Allow || (c.op == Read && s.state == 2 && s.id > 42)) {
+            s.state = 9;
+            s.answer = c.op == Allow ? "Fixed the retry check. All 18 tests passed." : "Demo complete. No commands were sent.";
+        } else if (c.op == Reply) {
+            s.state = 9;
+            s.prompt.assign(reinterpret_cast<const char *>(c.frame.bytes + HEADER), c.frame.size - HEADER);
+            s.answer = "Reply received in demo mode.";
+        }
+        c.taskState = s.state;
+        c.detail = s.prompt + "\n" + s.answer;
+        previewStats();
+        for (auto &item : c.savedRows)
+            if (item.id == s.id)
+                item.state = s.state;
+        if (c.listOp == Approvals && s.state != 5)
+            c.savedRows.clear();
+        return selectTask();
+    }
+    fail("Open the task list again.");
+}
+
+void move(uint32_t code, unsigned count)
+{
+    if (!count)
+        return;
+    if (code == LV_KEY_UP)
+        c.index = (c.index + count - 1) % count;
+    if (code == LV_KEY_DOWN)
+        c.index = (c.index + 1) % count;
+}
+
+std::string visible(const std::string &text, int height, unsigned page, bool &next)
+{
+    size_t off = 0, len = 0;
+    do {
+        off += len;
+        len = wrappedPrefix(text.substr(off), 296, height);
+    } while (page-- && len && off + len < text.size());
+    next = off + len < text.size();
+    return text.substr(off, len);
+}
+
+void paragraph(Paint &p, const std::string &text, int height)
+{
+    bool more = false;
+    const auto part = visible(text, height, c.line, more);
+    p.text(12, 44, 296, part, 14, INK, LV_TEXT_ALIGN_LEFT, height);
+    if (more)
+        p.right(310, 44 + height, 96, "Right >");
+}
+
+void chooseButton(Paint &p, const char *no, const char *yes)
+{
+    for (int i = 0; i < 2; ++i) {
+        const bool selected = c.yes == bool(i);
+        p.box(9 + i * 154, 170, 148, 34, selected ? INK : SHADE, 5, selected);
+        p.text(12 + i * 154, 178, 142, i ? yes : no, 16, INK, LV_TEXT_ALIGN_CENTER);
+    }
+    p.footer("Back", "Left", "Right", "Confirm");
+}
+
+std::string count(unsigned i)
+{
+    return c.haveStats ? std::to_string(c.counts[i]) : "-";
+}
+
+void list(Paint &p)
+{
+    const bool nodes = c.view == View::Nodes;
+    p.title(nodes               ? "Select gateway"
+            : c.op == Spaces    ? "Projects"
+            : c.op == Approvals ? "Approvals"
+                                : "Tasks",
+            nodes ? "PKI" : "Page " + std::to_string(c.page + 1));
+    if (c.rows.empty())
+        paragraph(p,
+                  nodes               ? "No PKI peers. Exchange node information with the Mac radio first."
+                  : c.op == Approvals ? "No pending approvals."
+                                      : "Nothing here yet.",
+                  120);
+    const unsigned start = c.index / 4 * 4;
+    for (unsigned i = start; i < c.rows.size() && i < start + 4; ++i) {
+        const auto &r = c.rows[i];
+        p.row(37 + 45 * (i - start), 45, i == c.index,
+              nodes            ? Icon{icons::Node}
+              : c.op == Spaces ? Icon{icons::Network}
+              : r.state == 5   ? Icon{icons::Key}
+                               : Icon{icons::Chat},
+              r.name, nodes ? nodeId(r.id) : STATES[r.state], r.subtitle);
+    }
+    p.footer("Back", !nodes && c.page ? "< Prev" : "Up", !nodes && c.more ? "Next >" : nodes ? "Down" : "N New", "Open");
+}
+
+std::string typed(uint32_t code)
+{
+    if (c.russian) {
+        constexpr char en[] = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>~";
+        constexpr char ru[] = "йцукенгшщзхъфывапролджэячсмитьбюёЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮЁ";
+        static_assert(sizeof(ru) == 2 * sizeof(en) - 1);
+        if (const auto *pos = strchr(en, code))
+            return std::string(ru + (pos - en) * 2, 2);
+    }
+    return std::string(1, char(code));
+}
+
+bool edit(Mesh &mesh, uint32_t code)
+{
+    auto &text = draft();
+    if (code == LV_KEY_ENTER) {
+        if (text.find_first_not_of(' ') != std::string::npos)
+            request(mesh, c.task ? Reply : Create, c.target.id, 0, text);
+    } else if (code == LV_KEY_CUSTOM_DIACRITIC || code == LV_KEY_UP)
+        c.russian = !c.russian;
+    else if (!c.task && !c.projects.empty() && (code == LV_KEY_LEFT || code == LV_KEY_RIGHT)) {
+        auto it = std::find_if(c.projects.begin(), c.projects.end(), [](auto &i) { return i.id == c.target.id; });
+        const auto n = c.projects.size();
+        compose(c.projects[(it - c.projects.begin() + (code == LV_KEY_LEFT ? n - 1 : 1)) % n], false);
+    } else if (code == LV_KEY_BACKSPACE && !text.empty()) {
+        size_t pos = text.size() - 1;
+        while (pos && (uint8_t(text[pos]) & 192) == 128)
+            --pos;
+        text.resize(pos);
+    } else if (code >= 32 && code < 127) {
+        auto glyph = typed(code);
+        if (text.size() + glyph.size() <= MAX_TEXT)
+            text += glyph;
+    }
+    return true;
+}
+
+void taskButtons(Paint &p)
+{
+    const bool active = c.taskState == 2 || c.taskState == 4 || c.taskState == 5;
+    const char *names[] = {c.taskState == 5   ? "Review"
+                           : c.taskState == 9 ? "Result"
+                                              : "Refresh",
+                           "Activity", active ? "Stop" : "Reply"};
+    for (unsigned i = 0; i < 3; i++) {
+        p.box(5 + i * 104, 180, 102, 31, i == c.index ? INK : SHADE, 5, i == c.index);
+        p.text(7 + i * 104, 187, 98, names[i], 14, INK, LV_TEXT_ALIGN_CENTER);
+    }
+    p.footer("Back", "Up Log", "Dn Sync", "Select");
+}
+
+void detail(Paint &p)
+{
+    p.title(c.session.subtitle.empty() ? "Task" : c.session.subtitle, STATES[c.taskState]);
+    p.text(10, 39, 300, c.session.name, 14);
+    auto sep = c.detail.find('\n');
+    const auto prompt = sep == std::string::npos ? c.session.name : c.detail.substr(0, sep);
+    const auto answer = sep == std::string::npos ? c.detail : c.detail.substr(sep + 1);
+    p.box(6, 59, 308, 52, INK, 5);
+    p.text(13, 61, 290, "YOU", 12, AMBER);
+    p.text(13, 75, 292, prompt.substr(0, wrappedPrefix(prompt, 292, 35)), 14, AMBER, LV_TEXT_ALIGN_LEFT, 35);
+    p.text(10, 113, 296, "MESHWORK", 12, MUTED);
+    p.text(10, 127, 300, answer.substr(0, wrappedPrefix(answer, 300, 52)), 14, INK, LV_TEXT_ALIGN_LEFT, 52);
+    taskButtons(p);
+}
+} // namespace
+
+void closeDemo()
+{
+    if (!c.demo)
+        return;
+    samples.clear();
+    c = std::move(live);
+}
+
+const Frame *take()
+{
+    if (c.demo || !c.queued)
+        return nullptr;
+    c.queued = false;
+    return &c.frame;
+}
+
+void delivery(uint32_t from, uint32_t id, bool failed)
+{
+    if (c.demo || c.view != View::Wait || !id || id != c.frame.packetId || (from != c.gateway && from != c.own))
+        return;
+    if (failed) {
+        c.failed = true;
+        c.online = false;
+    } else if (from == c.gateway)
+        c.delivered = true;
+}
+
+void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *p, size_t size)
+{
+    if (c.demo || c.view != View::Wait || !encrypted || from != c.gateway || to != c.own || size < HEADER ||
+        size > HEADER + MAX_TEXT || memcmp(p, "MW\1", 3) || (p[3] != (c.op | 128) && p[3] != 255) ||
+        memcmp(p + 4, c.frame.bytes + 4, 8) || p[16] != c.frame.bytes[16])
+        return;
+    const uint32_t id = read32(p + 12);
+    const uint8_t state = p[17] & 127;
+    if (state >= std::size(STATES))
+        return;
+    const uint8_t *data = p + HEADER;
+    size_t length = size - HEADER;
+    if (p[3] == 255) {
+        if (validText(data, length)) {
+            show(View::Error);
+            c.error.assign(reinterpret_cast<const char *>(data), length);
+        }
+        return;
+    }
+    if (c.op == Overview) {
+        if (length != 4)
+            return;
+        memcpy(c.counts, data, 4);
+        c.haveStats = true;
+        show(View::Main);
+    } else if (c.op == Tasks || c.op == Spaces || c.op == Approvals) {
+        std::vector<Item> items;
+        while (length) {
+            if (length < 6 || !read32(data) || data[4] >= std::size(STATES) || !data[5] || data[5] > length - 6 ||
+                items.size() >= 4 || !validText(data + 6, data[5]))
+                return;
+            std::string label(reinterpret_cast<const char *>(data + 6), data[5]);
+            auto sep = label.find('\n');
+            items.push_back({read32(data), label.substr(0, sep), data[4], sep == std::string::npos ? "" : label.substr(sep + 1)});
+            length -= 6 + data[5];
+            data += 6 + data[5];
+        }
+        c.rows = std::move(items);
+        if (c.op == Spaces)
+            c.projects = c.rows;
+        if (c.op == Spaces && c.creating && !c.rows.empty())
+            compose(c.rows.front(), false);
+        else
+            show(View::List);
+        c.creating = false;
+    } else {
+        if (!id || !validText(data, length) || (c.op != Approval && c.op != Create && id != c.task))
+            return;
+        c.body.assign(reinterpret_cast<const char *>(data), length);
+        if (c.op == Approval && state == 5) {
+            if ((p[17] & 128) || c.body.empty())
+                return;
+            c.approval = id;
+            show(View::Review);
+        } else if (c.op == History || c.op == Activity || c.op == Report) {
+            show(c.op == Report ? View::Result : View::Reader);
+        } else {
+            if (c.op == Create || c.op == Reply) {
+                if (c.sending < 0 || size_t(c.sending) >= c.outbox.size())
+                    return;
+                if (c.op == Create) {
+                    c.session = {id, c.outbox[c.sending].title};
+                    c.savedRows.clear();
+                }
+                c.outbox.erase(c.outbox.begin() + c.sending);
+                c.sending = -1;
+                c.haveStats = false;
+            }
+            c.task = id;
+            if (c.op == Allow || c.op == Deny || c.op == Stop)
+                c.haveStats = false;
+            for (auto &item : c.savedRows)
+                if (item.id == id)
+                    item.state = state;
+            if (c.listOp == Approvals && state != 5)
+                c.savedRows.clear();
+            c.taskState = state;
+            c.detail = c.body;
+            selectTask();
+        }
+    }
+    c.lastSeen = lv_tick_get();
+    c.online = true;
+    c.state = state;
+    c.page = p[16];
+    c.more = (p[17] & 128) != 0;
+}
+
+void open(Mesh &mesh)
+{
+    closeDemo();
+    c.own = mesh.status().own;
+    c.tx = mesh.status().tx;
+    c.preset = mesh.status().preset ? mesh.status().preset : "LoRa";
+    if (!c.initialized) {
+        c.initialized = true;
+#if defined(ARDUINO_ARCH_ESP32) || defined(ESP32) || defined(ARCH_ESP32)
+        Preferences prefs;
+        if (prefs.begin("meshwork", true)) {
+            const auto saved = prefs.getULong64("gateway", 0);
+            c.gateway = saved >> 32;
+            c.keyHash = uint32_t(saved);
+            prefs.end();
+        }
+#endif
+    }
+    if (c.view != View::Wait)
+        show(View::Main);
+}
+
+const char *summary()
+{
+    if (c.demo)
+        return "Demo";
+    if (c.view == View::Wait)
+        return expired() ? "Check link" : c.delivered ? "Delivered" : "Sending";
+    if (c.view == View::Review)
+        return "Review";
+    if (!c.outbox.empty())
+        return "Queued";
+    if (c.haveStats && c.counts[0])
+        return "Review";
+    return connected() ? "Mac online" : c.gateway ? "Direct" : "Setup";
+}
+
+bool key(Mesh &mesh, uint32_t code)
+{
+    const bool enter = code == LV_KEY_ENTER, left = code == LV_KEY_LEFT, right = code == LV_KEY_RIGHT;
+    if (!c.demo)
+        c.tx = mesh.status().tx;
+    if (code == LV_KEY_ESC) {
+        if (c.view == View::Main) {
+            if (!c.demo)
+                return false;
+            closeDemo();
+            return true;
+        }
+        if (c.view == View::Confirm || c.view == View::Review || c.view == View::Reader || c.view == View::Result ||
+            (c.view == View::Compose && c.task))
+            selectTask();
+        else if (c.view == View::Detail)
+            restoreList();
+        else if (c.view == View::Pair)
+            choose(mesh);
+        else if (c.view == View::Outbox || c.view == View::Nodes)
+            show(View::Gateway);
+        else
+            show(View::Main);
+        return true;
+    }
+    switch (c.view) {
+    case View::Main:
+        if (code == 'D' || code == 'd') {
+            if (c.demo)
+                closeDemo();
+            else
+                previewStart();
+            break;
+        }
+        move(code, 5);
+        if (enter || left || right || code == 'n' || code == 'N') {
+            if (!c.gateway)
+                choose(mesh);
+            else if (right || code == 'n' || code == 'N')
+                newTask(mesh);
+            else if (left || c.index == 3) {
+                c.creating = false;
+                request(mesh, Spaces);
+            } else if (c.index == 4)
+                show(View::Gateway);
+            else if (c.index == 2)
+                newTask(mesh);
+            else {
+                c.project = 0;
+                request(mesh, c.index == 0 ? Approvals : Tasks);
+            }
+        }
+        break;
+    case View::Gateway:
+        move(code, 3);
+        if (enter) {
+            if (c.index == 0)
+                request(mesh, Overview);
+            else if (c.index == 1)
+                show(View::Outbox);
+            else if (c.demo)
+                c.online = !c.online;
+            else if (!c.outbox.empty())
+                fail("Clear the queue before changing gateway.");
+            else
+                choose(mesh);
+        }
+        break;
+    case View::Outbox:
+        move(code, c.outbox.size());
+        if (!c.outbox.empty()) {
+            if (enter) {
+                c.sending = c.index;
+                c.frame = c.outbox[c.index].frame;
+                c.op = Op(c.frame.bytes[3]);
+                if (c.op == Reply)
+                    c.task = read32(c.frame.bytes + 12);
+                c.session = {c.task, c.outbox[c.index].title};
+                transmit(mesh);
+            } else if (code == LV_KEY_BACKSPACE) {
+                c.outbox.erase(c.outbox.begin() + c.index);
+                c.index = 0;
+            }
+        }
+        break;
+    case View::Nodes:
+        move(code, c.rows.size());
+        if (enter && !c.rows.empty()) {
+            c.target = c.rows[c.index];
+            c.selectedHash = fingerprint(mesh, c.target.id);
+            show(View::Pair);
+        }
+        break;
+    case View::Pair:
+        if (left || right)
+            c.yes = right;
+        if (enter && c.yes) {
+            const auto hash = fingerprint(mesh, c.target.id);
+            if (!hash || hash != c.selectedHash) {
+                fail("Node key unavailable");
+                break;
+            }
+#if defined(ARDUINO_ARCH_ESP32) || defined(ESP32) || defined(ARCH_ESP32)
+            Preferences prefs;
+            if (!prefs.begin("meshwork", false) || !prefs.putULong64("gateway", (uint64_t(c.target.id) << 32) | hash)) {
+                fail("Cannot save gateway");
+                break;
+            }
+            prefs.end();
+#endif
+            c.drafts.clear();
+            c.savedRows.clear();
+            c.projects.clear();
+            c.task = c.project = 0;
+            c.online = c.haveStats = false;
+            c.gateway = c.target.id;
+            c.keyHash = hash;
+            request(mesh, Overview);
+        } else if (enter)
+            choose(mesh);
+        break;
+    case View::Wait:
+        if (enter && expired())
+            transmit(mesh);
+        break;
+    case View::Error:
+        if (enter)
+            show(View::Main);
+        break;
+    case View::List:
+        move(code, c.rows.size());
+        if (right && c.more && c.page < 255)
+            request(mesh, c.op, c.op == Tasks ? c.project : 0, c.page + 1);
+        else if (left && c.page)
+            request(mesh, c.op, c.op == Tasks ? c.project : 0, c.page - 1);
+        else if (code == 'n' || code == 'N') {
+            if (c.op == Spaces && !c.rows.empty())
+                compose(c.rows[c.index], false);
+            else
+                newTask(mesh);
+        } else if (enter && !c.rows.empty()) {
+            c.target = c.rows[c.index];
+            if (c.op == Spaces) {
+                c.project = c.target.id;
+                request(mesh, Tasks, c.project);
+            } else {
+                c.task = c.target.id;
+                c.session = c.target;
+                c.savedRows = c.rows;
+                c.listIndex = c.index;
+                c.listPage = c.page;
+                c.listOp = c.op;
+                c.listMore = c.more;
+                if (c.op == Approvals) {
+                    c.taskState = 5;
+                    c.detail = "Check task status with Down.";
+                    request(mesh, Approval, c.task);
+                } else
+                    request(mesh, Read, c.task);
+            }
+        }
+        break;
+    case View::Compose:
+        return edit(mesh, code);
+    case View::Detail:
+        if (left || right)
+            move(left ? LV_KEY_UP : LV_KEY_DOWN, 3);
+        else if (code == LV_KEY_UP)
+            request(mesh, History, c.task);
+        else if (code == LV_KEY_DOWN)
+            request(mesh, Read, c.task);
+        else if (enter) {
+            if (c.index == 0)
+                request(mesh, c.taskState == 5 ? Approval : c.taskState == 9 ? Report : Read, c.task);
+            else if (c.index == 1)
+                request(mesh, Activity, c.task);
+            else if (c.taskState == 2 || c.taskState == 4 || c.taskState == 5)
+                show(View::Confirm);
+            else
+                compose(c.session, true);
+        }
+        break;
+    case View::Reader:
+    case View::Result:
+    case View::Review: {
+        const bool review = c.view == View::Review;
+        bool next = false;
+        visible(c.body, review ? 106 : c.view == View::Result ? 122 : 158, c.line, next);
+        const bool forward = right || code == LV_KEY_DOWN;
+        const bool earlier = left || code == LV_KEY_UP;
+        if (forward && next) {
+            ++c.line;
+            break;
+        }
+        if (review) {
+            if (left && c.yes)
+                c.yes = false;
+            else if (earlier && c.line) {
+                --c.line;
+                c.yes = false;
+            } else if (right && !next)
+                c.yes = true;
+            else if (enter && !next)
+                request(mesh, c.yes ? Allow : Deny, c.approval);
+        } else if (earlier && c.line)
+            --c.line;
+        else if (forward && c.more && c.page < 255)
+            request(mesh, c.op, c.task, c.page + 1);
+        else if (earlier && c.page)
+            request(mesh, c.op, c.task, c.page - 1);
+        else if (enter && c.view == View::Result)
+            compose(c.session, true);
+        else if (enter)
+            selectTask();
+        break;
+    }
+    case View::Confirm:
+        if (left || right)
+            c.yes = right;
+        if (enter) {
+            if (c.yes)
+                request(mesh, Stop, c.task);
+            else
+                selectTask();
+        }
+        break;
+    }
+    return true;
+}
+
+void draw(Paint &p)
+{
+    if (c.demo) {
+        p.box(93, 0, 45, 16, INK);
+        p.text(96, 0, 42, "DEMO", 12, AMBER);
+    }
+    switch (c.view) {
+    case View::Main: {
+        const char *status = !c.gateway ? "Setup" : connected() ? "Online" : "No reply";
+        p.title("MeshWork", c.demo ? "DEMO / Mac" : "Mac / " + c.preset);
+        p.box(5, 39, 310, 47, INK, 5);
+        p.text(13, 44, 114, "GO GATEWAY", 12, AMBER);
+        p.text(13, 60, 114, status, 14, AMBER);
+        const char *labels[] = {"Review", "Active", "Queue"};
+        for (unsigned i = 0; i < 3; i++) {
+            int x = 133 + i * 60;
+            p.box(x, 46, 1, 33, MUTED);
+            p.text(x + 1, 41, 58, i < 2 ? count(i) : std::to_string(c.outbox.size()), 20, AMBER, LV_TEXT_ALIGN_CENTER);
+            p.text(x + 1, 67, 58, labels[i], 12, AMBER, LV_TEXT_ALIGN_CENTER);
+        }
+        const std::string info[] = {count(0), count(2), "Create", count(3), status};
+        for (unsigned i = 0; i < 5; i++)
+            p.row(89 + 25 * i, 25, c.index == i, ICONS[i], MENUS[i], info[i]);
+        p.footer("Back", c.demo ? "D Exit" : "D Demo", "N New", "Open");
+        break;
+    }
+    case View::Gateway: {
+        p.title("Link and queue", c.preset);
+        p.text(12, 43, 296, "M9  >  Meshtastic  >  Mac", 16);
+        const char *labels[] = {"LoRa TX", "Go gateway", "Pending on M9", "Storage"};
+        const std::string info[] = {c.tx ? "Enabled" : "Off", connected() ? "Online" : "No recent reply",
+                                    std::to_string(c.outbox.size()) + " / 5", "RAM"};
+        for (unsigned i = 0; i < 4; i++) {
+            if (!(i % 2))
+                p.box(6, 66 + 20 * i, 308, 20, SHADE);
+            p.text(12, 68 + i * 20, 147, labels[i], 14);
+            p.right(305, 70 + i * 20, 141, info[i]);
+        }
+        const char *choices[] = {"Sync overview", "Open queue",
+                                 c.demo ? (c.online ? "Go offline" : "Reconnect") : "Change gateway"};
+        p.row(157, 40, true, icons::Network, choices[c.index], c.demo ? "Demo" : nodeId(c.gateway));
+        p.footer("Back", "Up", "Down", "Select");
+        break;
+    }
+    case View::Outbox:
+        p.title("Send queue", std::to_string(c.outbox.size()) + " / 5");
+        if (c.outbox.empty())
+            paragraph(p, "No queued commands.", 120);
+        for (unsigned i = 0; i < c.outbox.size(); i++) {
+            auto &q = c.outbox[i];
+            p.row(37 + 36 * i, 36, i == c.index, icons::Chat, q.title, q.frame.bytes[3] == Create ? "New" : "Reply",
+                  std::string(reinterpret_cast<const char *>(q.frame.bytes + HEADER), q.frame.size - HEADER));
+        }
+        p.footer("Back", "Up / Dn", "Del", "Send");
+        break;
+    case View::List:
+    case View::Nodes:
+        list(p);
+        break;
+    case View::Pair:
+        p.title("Use this gateway?", "PKI");
+        paragraph(p, c.target.name + "\n" + nodeId(c.target.id) + "\nVerify this node on the Mac before sending tasks.", 106);
+        chooseButton(p, "Cancel", "Connect");
+        break;
+    case View::Compose: {
+        auto text = draft();
+        p.title(c.task ? "Reply" : "New task", c.russian ? "RU" : "EN");
+        p.icon(icons::Tool, 11, 43);
+        p.text(33, 41, 176, c.target.name, 16);
+        p.right(310, 44, 95, c.task ? "Session" : "Project");
+        p.box(5, 64, 310, 109, INK, 5, 1);
+        const bool empty = text.empty();
+        const auto size = text.size();
+        if (empty)
+            text = "What should I do?";
+        else
+            text += "_";
+        while (wrappedPrefix(text, 292, 94) < text.size()) {
+            size_t end = 1;
+            while (end < text.size() && (uint8_t(text[end]) & 192) == 128)
+                ++end;
+            text.erase(0, end);
+        }
+        p.text(13, 71, 292, text, 14, empty ? MUTED : INK, LV_TEXT_ALIGN_LEFT, 94);
+        p.text(10, 177, 200, connected() ? "Via Mac" : "Queue on M9", 12, MUTED);
+        p.right(311, 177, 106, std::to_string(size) + " / 160 B");
+        p.text(10, 195, 300, c.task ? "Continue this session" : "Left / Right changes project", 12, MUTED);
+        p.footer("Back", "Up RU/EN", "Delete", connected() ? "Send" : "Queue");
+        break;
+    }
+    case View::Wait:
+        p.title("MeshWork", nodeId(c.gateway));
+        p.row(50, 40, false, icons::Network, "Radio", c.delivered ? "Delivered" : c.failed ? "Failed" : "Sent");
+        p.row(90, 40, false, icons::Tool, "Gateway", expired() ? "No reply" : "Waiting");
+        p.text(12, 157, 296, expired() ? "Retry uses the same request ID." : "Esc leaves this screen.", 14);
+        p.footer("Back", "", "", expired() ? "Retry" : "Wait");
+        break;
+    case View::Error:
+        p.title("MeshWork", "Check link");
+        paragraph(p, c.error, 160);
+        p.footer("Back", "", "", "Menu");
+        break;
+    case View::Detail:
+        detail(p);
+        break;
+    case View::Reader: {
+        p.title(c.op == Activity ? "Activity" : "Task history", STATES[c.taskState]);
+        if (c.op == Activity && std::count(c.body.begin(), c.body.end(), '\n') < 6 &&
+            wrappedPrefix(c.body, 278, 158) == c.body.size()) {
+            bool more = false;
+            auto steps = visible(c.body, 158, c.line, more);
+            size_t start = 0;
+            int y = 45;
+            while (start < steps.size() && y < 195) {
+                auto end = steps.find('\n', start);
+                p.box(12, y + 4, 10, 10, INK, 5);
+                p.text(32, y, 278, steps.substr(start, end - start), 14);
+                if (end == std::string::npos)
+                    break;
+                p.box(16, y + 12, 2, 17, MUTED);
+                y += 26;
+                start = end + 1;
+            }
+        } else
+            paragraph(p, c.body, 158);
+        p.footer("Back", "Earlier", "Later", "Task");
+        break;
+    }
+    case View::Result: {
+        p.title("Result", c.session.name);
+        bool more = false;
+        auto text = visible(c.body, 122, c.line, more);
+        p.box(6, 41, 308, (more || c.line || wrappedPrefix(text, 296, 54) != text.size()) ? 135 : 65, INK, 5);
+        if (!more && !c.line && wrappedPrefix(text, 296, 54) == text.size())
+            p.text(12, 128, 296, "Summary received", 16);
+        p.text(12, 48, 296, text, 14, AMBER, LV_TEXT_ALIGN_LEFT, 122);
+        p.text(12, 187, 296, more || c.more ? "Right for details" : "End of result", 14);
+        p.footer("Back", "Prev", "More", "Reply");
+        break;
+    }
+    case View::Review:
+        p.title("Approval", c.session.subtitle);
+        if (const auto split = c.body.find('\n'); !c.line && split != std::string::npos &&
+                                                  measure(c.body.substr(0, split).c_str(), 14) <= 292 &&
+                                                  wrappedPrefix(c.body.substr(split + 1), 296, 88) == c.body.size() - split - 1) {
+            p.box(6, 42, 308, 27, INK, 5);
+            p.text(13, 47, 292, c.body.substr(0, split), 14, AMBER);
+            p.text(12, 75, 296, c.body.substr(split + 1), 14, INK, LV_TEXT_ALIGN_LEFT, 88);
+        } else
+            paragraph(p, c.body, 106);
+        chooseButton(p, "Deny", "Allow once");
+        break;
+    case View::Confirm:
+        p.title("Stop task?", c.session.subtitle);
+        p.box(6, 42, 308, 28, INK, 5);
+        p.text(13, 48, 294, c.session.name, 14, AMBER);
+        p.text(10, 84, 300, "Interrupt this task? Completed changes will remain.", 14, INK, LV_TEXT_ALIGN_LEFT, 75);
+        chooseButton(p, "Cancel", "Stop");
+        break;
+    }
+}
+} // namespace flipctl::meshwork
+#endif

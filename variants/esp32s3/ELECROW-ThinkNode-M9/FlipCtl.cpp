@@ -1,6 +1,7 @@
 #ifdef M9_FLIPCTL_FOCUS
 #include "FlipCtl.h"
 #include "FlipCtlPaint.h"
+#include "MeshWork.h"
 #include "input/DiacriticRotation.h"
 #include <cmath>
 #include <cstdio>
@@ -20,14 +21,14 @@ constexpr uint32_t NO_ID = UINT32_MAX;
 constexpr unsigned CHANNELS = 8;
 constexpr size_t MAX_BYTES = 220;
 constexpr unsigned VISIBLE = 5;
-enum class Page { Home, Nodes, Filters, Detail, Channels, Chats, Chat, Quick, Map, Settings, Tools, Reader };
+enum class Page { Home, Nodes, Filters, Detail, Channels, Chats, Chat, Quick, Map, Work, Settings, Tools, Reader };
 enum class Filter { All, Online, Direct, Location, Key };
 
 const char *const FILTERS[] = {"All nodes", "Online", "Direct", "Has position", "Has public key"};
 const char *const TOOLS[] = {"Mesh detector", "Signal scanner", "Trace route", "Neighbors", "Statistics", "Packet log"};
 const char *const SETTINGS[] = {"Tools", "Brightness", "Screen timeout", "Message alert", "Device role", "All settings"};
-const char *const MENU[] = {"Chats", "Nodes", "Channels", "Map", "Settings"};
-constexpr Icon ICONS[] = {icons::Chat, icons::Network, icons::Channel, icons::Map, icons::Settings};
+const char *const MENU[] = {"MeshWork", "Chats", "Nodes", "Channels", "Map", "Settings"};
+constexpr Icon ICONS[] = {icons::Tool, icons::Chat, icons::Network, icons::Channel, icons::Map, icons::Settings};
 constexpr Icon TOOL_ICONS[] = {icons::Detector, icons::Scanner, icons::Network, icons::Node, icons::Statistics, icons::Log};
 constexpr Icon SETTINGS_ICONS[] = {icons::Tool, icons::Screen, icons::Power, icons::Alert, icons::Role, icons::Settings};
 constexpr Icon FILTER_ICONS[] = {icons::Network, icons::Channel, icons::Node, icons::Map, icons::Key};
@@ -35,7 +36,7 @@ constexpr Action SETTINGS_ACTIONS[] = {Action::Settings, Action::Brightness, Act
                                        Action::Alert,    Action::Role,       Action::Settings};
 constexpr Action TOOL_ACTIONS[] = {Action::Detector, Action::Scanner,    Action::Route,
                                    Action::Home,     Action::Statistics, Action::Packets};
-constexpr Page SECTIONS[] = {Page::Chats, Page::Nodes, Page::Channels, Page::Map, Page::Settings};
+constexpr Page SECTIONS[] = {Page::Work, Page::Chats, Page::Nodes, Page::Channels, Page::Map, Page::Settings};
 
 template <typename... Args> std::string format(const char *pattern, Args... args)
 {
@@ -275,6 +276,7 @@ class Screen
 
     void home()
     {
+        meshwork::closeDemo();
         if (mesh.panel() != Panel::Home)
             mesh.act(Action::Home);
         depth = 0;
@@ -451,8 +453,10 @@ class Screen
         case Page::Home:
             if (SECTIONS[i] == Page::Map)
                 return openMap();
-            if (SECTIONS[i] == Page::Settings && mesh.status().locked)
+            if ((SECTIONS[i] == Page::Settings || SECTIONS[i] == Page::Work) && mesh.status().locked)
                 return native(Action::Settings);
+            if (SECTIONS[i] == Page::Work)
+                meshwork::open(mesh);
             push(SECTIONS[i]);
             break;
         case Page::Nodes:
@@ -526,6 +530,11 @@ class Screen
             return home();
         if (page == Page::Home && code == LV_KEY_ENTER && key.held) {
             classic = mesh.act(Action::Classic);
+            return;
+        }
+        if (page == Page::Work && code != MAP_KEY && code != CHAT_KEY && code != REPLY_KEY) {
+            if (mesh.status().locked || !meshwork::key(mesh, code))
+                back();
             return;
         }
         if (code == LV_KEY_ESC)
@@ -654,6 +663,8 @@ class Screen
             inNative |= panel != Panel::Dialog;
             return;
         }
+        if (cursor.page == Page::Work && mesh.status().locked)
+            home();
         const bool returning = lv_obj_is_hidden(root);
         if (panel == Panel::Home && (inNative || cursor.page == Page::Chat || cursor.page == Page::Quick ||
                                      cursor.page == Page::Reader || cursor.page == Page::Map))
@@ -750,6 +761,9 @@ void Screen::draw(Paint &p)
         p.icon(icons::Bolt, 302, 3, false, AMBER);
     }
     switch (cursor.page) {
+    case Page::Work:
+        meshwork::draw(p);
+        break;
     case Page::Home:
         dashboard(p, s);
         break;
@@ -815,11 +829,15 @@ void Screen::dashboard(Paint &p, const Status &s)
     const auto gps = !s.gps                              ? "GPS off"
                      : self && self->position.satellites ? format("%u sats", self->position.satellites)
                                                          : "GPS";
-    const std::string info[] = {s.restored ? format("%u new", s.unread) : "Syncing", format("%u / %u online", nearby, total),
-                                format("%u / 8", channels), gps, s.locked ? "Locked" : "Tools"};
+    const std::string info[] = {s.locked ? "Locked" : meshwork::summary(),
+                                s.restored ? format("%u new", s.unread) : "Syncing",
+                                format("%u / %u online", nearby, total),
+                                format("%u / 8", channels),
+                                gps,
+                                s.locked ? "Locked" : "Tools"};
     p.box(6, 69, 308, 1, LINE);
     for (unsigned i = 0; i < std::size(MENU); ++i)
-        p.row(71 + i * 29, 29, cursor.index == i, ICONS[i], MENU[i], info[i]);
+        p.row(71 + i * 24, 24, cursor.index == i, ICONS[i], MENU[i], info[i]);
     p.footer("Chats", "Map", "Preset", "Open");
 }
 
