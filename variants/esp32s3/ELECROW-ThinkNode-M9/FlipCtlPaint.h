@@ -77,7 +77,7 @@ inline std::string fit(std::string s, int width, int size)
     return s.substr(0, start) + "...";
 }
 
-enum class Icon { Chat, Node, Channel, Map, Settings, Tool, Check, Clock, Mail, Pin, Screen };
+enum class Icon { Chat, Node, Channel, Lock, OpenLock, Key, Map, Settings, Tool, Check, Clock, Mail, Pin, Screen };
 
 class Paint
 {
@@ -155,6 +155,20 @@ class Paint
             bar(9, 0, 1, 14);
             bar(1, 4, 12, 1);
             bar(1, 9, 12, 1);
+            break;
+        case Icon::Lock:
+        case Icon::OpenLock:
+            box(x + 1, y + 6, 12, 8, INK, 2, 1);
+            bar(6, 8, 2, 3);
+            bar(3, 2, 2, 5);
+            bar(4, 0, 6, 2);
+            bar(9, 2, 2, kind == Icon::Lock ? 5 : 2);
+            break;
+        case Icon::Key:
+            box(x, y + 3, 8, 8, INK, 4, 2);
+            bar(7, 6, 7, 2);
+            bar(12, 7, 2, 4);
+            bar(9, 7, 1, 3);
             break;
         case Icon::Map:
             for (int i = 0; i < 3; ++i)

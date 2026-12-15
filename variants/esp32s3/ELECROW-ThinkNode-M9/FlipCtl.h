@@ -2,10 +2,14 @@
 
 #include "FlipCtlInput.h"
 #include "graphics/common/ChatHistory.h"
+#include "meshtastic/channel.pb.h"
 #include <array>
 
 namespace flipctl
 {
+enum class ChannelKey { None, Default, Custom, Unknown };
+ChannelKey classifyChannel(const meshtastic_Channel *list, size_t count, uint32_t id);
+
 enum class Panel { Home, Chat, Map, Dialog, Tool, Controller, Native };
 enum class Action {
     Home,
@@ -56,6 +60,7 @@ struct Mesh {
     virtual Panel panel() const = 0;
     virtual const NodeStore::Records &nodes() const = 0;
     virtual const char *channelName(uint32_t id) const = 0;
+    virtual ChannelKey channelKey(uint32_t id) const = 0;
     virtual uint32_t chatId() const = 0;
     virtual unsigned chatCount() const = 0;
     virtual uint32_t chatAt(unsigned index) const = 0;

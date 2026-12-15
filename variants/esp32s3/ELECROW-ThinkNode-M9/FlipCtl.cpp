@@ -434,7 +434,7 @@ class Screen
         }
     }
 
-    void choose(bool held)
+    void choose()
     {
         const auto i = cursor.index;
         if (cursor.page == Page::Detail)
@@ -478,8 +478,6 @@ class Screen
                 return notify("Reply does not fit");
             lv_textarea_add_text(input, reply);
             back();
-            if (held)
-                send();
             break;
         }
         case Page::Settings:
@@ -576,7 +574,7 @@ class Screen
                 return push(Page::Channels);
         }
         if (code == LV_KEY_ENTER || code == LV_KEY_RIGHT)
-            return choose(key.held);
+            return choose();
         unsigned n = count();
         if (n && code == LV_KEY_UP)
             cursor.index = (cursor.index + n - 1) % n;
@@ -879,6 +877,19 @@ void Screen::list(Paint &p, const Status &s)
         case Page::Chats:
         case Page::Channels: {
             const uint32_t id = page == Page::Chats ? mesh.chatAt(i) : channelAt(i);
+            if (page == Page::Channels) {
+                const auto key = mesh.channelKey(id);
+                const Icon icon = key == ChannelKey::None      ? Icon::OpenLock
+                                  : key == ChannelKey::Default ? Icon::Key
+                                  : key == ChannelKey::Custom  ? Icon::Lock
+                                                               : Icon::Channel;
+                const char *label = key == ChannelKey::None      ? "No key"
+                                    : key == ChannelKey::Default ? "Default key"
+                                    : key == ChannelKey::Custom  ? "Custom key"
+                                                                 : "Key unknown";
+                p.row(y, height, selected, icon, name(id), format("CH %u", id), label);
+                break;
+            }
             const auto *history = mesh.history(id);
             std::string last = "No messages";
             if (history && history->size())

@@ -63,6 +63,11 @@ if (screensInitialised) {
             return lv_label_get_text(v.channel[id]);
         }
 
+        flipctl::ChannelKey channelKey(uint32_t id) const override
+        {
+            return flipctl::classifyChannel(v.db.channel, c_max_channels, id);
+        }
+
         uint32_t chatId() const override
         {
             return v.activeMsgContainer ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(v.activeMsgContainer->user_data))
