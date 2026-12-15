@@ -3,6 +3,7 @@
 #include "FlipCtl.h"
 #include "FlipCtlPaint.h"
 #include "MeshWorkCache.h"
+#include "MeshWorkObjects.h"
 #include "MeshWorkProtocol.h"
 #include "input/DiacriticRotation.h"
 #include <cstdio>
@@ -20,6 +21,7 @@ namespace
 {
 constexpr size_t HEADER = wire::HEADER, MAX_TEXT = wire::BLOCK;
 wire::Codec codec;
+wire::Objects objects;
 wire::Card card;
 IStorage *volume = nullptr;
 Frame outbound;
@@ -56,6 +58,7 @@ constexpr Icon ICONS[] = {icons::Key, icons::Chat, icons::Tool, icons::Network, 
 struct Pending {
     Frame frame;
     std::string title;
+    Frame sent{};
 };
 struct Client {
     Frame frame;
@@ -67,6 +70,8 @@ struct Client {
     uint8_t page = 0, state = 0;
     bool queued = false, delivered = false, failed = false, more = false, yes = false;
     bool demo = false;
+    uint8_t features = 0;
+    bool object = false, cached = false;
     bool initialized = false, russian = false, creating = false, haveStats = false, online = false, tx = false;
     uint8_t counts[4]{};
     uint32_t lastSeen = 0;
@@ -196,28 +201,64 @@ bool connected()
 
 void previewRequest();
 
-void transmit(Mesh &mesh)
+bool supports(Op op)
 {
-    if (c.demo)
-        return previewRequest();
-    if (!mesh.status().tx || mesh.status().locked || !c.keyHash || fingerprint(mesh, c.gateway) != c.keyHash)
-        return fail("Check TX and gateway key");
-    c.frame.packetId = randomId();
-    c.frame.destination = c.gateway;
-    recovery = 0;
-    if (!codec.encode(c.frame, outbound))
-        return fail("Cannot encode MW2");
+    if (op == Create || op == Reply)
+        return c.features & wire::Commands;
+    if (op == History)
+        return c.features & wire::Log;
+    return (op == Activity || op == Report) && (c.features & wire::Resources);
+}
+
+void queueFrame()
+{
+    outbound.packetId = c.frame.packetId = randomId();
+    outbound.destination = c.gateway;
     c.started = lv_tick_get();
     c.delivered = c.failed = false;
     c.queued = true;
     show(View::Wait);
 }
 
-void request(Mesh &mesh, Op op, uint32_t id = 0, uint8_t page = 0, const std::string &text = {})
+void transmit(Mesh &mesh)
+{
+    if (c.demo)
+        return previewRequest();
+    if (!mesh.status().tx || mesh.status().locked || !c.keyHash || fingerprint(mesh, c.gateway) != c.keyHash)
+        return fail("Check TX and gateway key");
+    c.frame.destination = c.gateway;
+    recovery = 0;
+    Frame *sent = c.sending >= 0 && size_t(c.sending) < c.outbox.size() ? &c.outbox[c.sending].sent : nullptr;
+    const bool retry = sent && sent->size;
+    c.object = retry ? sent->bytes[2] == wire::OBJECT_VERSION : supports(c.op) && !c.frame.bytes[16];
+    if (c.object && !objects.begin(c.frame, outbound, retry ? sent : nullptr)) {
+        if (retry)
+            return fail("MW3 unavailable. Keep queued.");
+        c.object = false;
+    }
+    if (!c.object && !codec.encode(c.frame, outbound))
+        return fail("Cannot encode MW2");
+    // Pin the original protocol, ID and MW3 hint across retries.
+    if (sent && !retry)
+        *sent = outbound;
+    queueFrame();
+}
+
+void request(Mesh &mesh, Op op, uint32_t id = 0, uint8_t page = 0, const std::string &text = {}, bool refresh = false)
 {
     if (text.size() > MAX_TEXT)
         return fail("Prompt too long");
     c.op = op;
+    c.cached = c.object = false;
+    c.queued = false;
+    if (!c.demo && !refresh && !page && supports(op) && (op == History || op == Report) && c.keyHash &&
+        c.keyHash == fingerprint(mesh, c.gateway) && objects.cached(op, id, c.body)) {
+        c.cached = c.object = true;
+        c.more = false;
+        c.page = 0;
+        show(op == Report ? View::Result : View::Reader);
+        return;
+    }
     c.frame = {};
     auto p = c.frame.bytes;
     p[0] = 'M';
@@ -588,10 +629,74 @@ void delivery(uint32_t from, uint32_t id, bool failed)
         c.delivered = true;
 }
 
+static void receiveObject(const uint8_t *packet, size_t size)
+{
+    const auto progress = objects.append(packet, size);
+    if (progress == wire::Progress::Ignore)
+        return;
+    if (progress == wire::Progress::Advanced) {
+        c.started = lv_tick_get();
+        c.delivered = true;
+        c.failed = false;
+        return;
+    }
+    if (progress != wire::Progress::Complete || !objects.state() || objects.state() >= std::size(STATES) ||
+        !validText(objects.data(), objects.size())) {
+        if (objects.repair(outbound, false)) {
+            recovery = 1;
+            return queueFrame();
+        }
+        return fail("Invalid MW3 result");
+    }
+    const auto id = objects.task();
+    const auto state = objects.state();
+    const bool command = c.op == Create || c.op == Reply;
+    if (command && (c.sending < 0 || size_t(c.sending) >= c.outbox.size()))
+        return;
+    objects.accept();
+    c.lastSeen = lv_tick_get();
+    c.online = true;
+    c.queued = c.more = c.cached = false;
+    c.page = 0;
+    c.state = state;
+    c.body.assign(reinterpret_cast<const char *>(objects.data()), objects.size());
+    if (!command) {
+        show(c.op == Report ? View::Result : View::Reader);
+        return;
+    }
+    if (c.op == Create) {
+        c.session = {id, c.outbox[c.sending].title};
+        c.savedRows.clear();
+    }
+    c.outbox.erase(c.outbox.begin() + c.sending);
+    c.sending = -1;
+    c.haveStats = false;
+    c.task = id;
+    c.taskState = state;
+    for (auto &item : c.savedRows)
+        if (item.id == id)
+            item.state = state;
+    c.detail.assign(reinterpret_cast<const char *>(c.frame.bytes + HEADER), c.frame.size - HEADER);
+    c.detail += '\n';
+    size_t preview = std::min(c.body.size(), MAX_TEXT);
+    while (preview && preview < c.body.size() && (uint8_t(c.body[preview]) & 192) == 128)
+        --preview;
+    c.detail.append(c.body, 0, preview);
+    if (state == 9) {
+        c.op = Report;
+        show(View::Result);
+    } else
+        selectTask();
+}
+
 void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *packet, size_t wireSize)
 {
-    if (c.demo || c.view != View::Wait || !encrypted || from != c.gateway || to != c.own || wireSize < HEADER + 1 ||
-        wireSize > wire::MAX_PACKET || memcmp(packet + 4, c.frame.bytes + 4, 8) || packet[16] != c.frame.bytes[16])
+    if (c.demo || c.view != View::Wait || !encrypted || !c.gateway || from != c.gateway || to != c.own || !packet ||
+        wireSize > wire::MAX_PACKET)
+        return;
+    if (c.object)
+        return receiveObject(packet, wireSize);
+    if (wireSize < HEADER + 1 || memcmp(packet + 4, c.frame.bytes + 4, 8) || packet[16] != c.frame.bytes[16])
         return;
     if (packet[HEADER] == wire::MISS) {
         if (packet[3] != c.op || (recovery & 1))
@@ -634,8 +739,11 @@ void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *packet, 
         return;
     }
     if (c.op == Overview) {
-        if (length != 4)
+        if (length != 4 && (length != 8 || memcmp(data + 4, "MW\3", 3)))
             return;
+        c.features = length == 8 ? data[7] & 15 : 0;
+        if (!c.features)
+            objects.clear();
         memcpy(c.counts, data, 4);
         c.haveStats = true;
         show(View::Main);
@@ -690,6 +798,8 @@ void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *packet, 
                     item.state = state;
             if (c.listOp == Approvals && state != 5)
                 c.savedRows.clear();
+            if (c.op != Read || state != 9)
+                objects.invalidate(id);
             c.taskState = state;
             c.detail = c.body;
             selectTask();
@@ -752,6 +862,13 @@ static bool enableCard(bool enable)
 void open(Mesh &mesh)
 {
     closeDemo();
+    if (c.own && c.own != mesh.status().own) {
+        objects.clear();
+        codec.reset();
+        card.clear();
+        cardEnabled = false;
+        c = Client{};
+    }
     c.own = mesh.status().own;
     c.tx = mesh.status().tx;
     c.preset = mesh.status().preset ? mesh.status().preset : "LoRa";
@@ -769,6 +886,14 @@ void open(Mesh &mesh)
                 enableCard(true);
         }
 #endif
+    }
+    if (c.gateway && c.keyHash != fingerprint(mesh, c.gateway)) {
+        c.features = 0;
+        objects.clear();
+        if (c.view == View::Wait) {
+            c.queued = false;
+            return fail("Check gateway key");
+        }
     }
     if (c.view != View::Wait)
         show(View::Main);
@@ -795,6 +920,8 @@ bool key(Mesh &mesh, uint32_t code)
     if (!c.demo)
         c.tx = mesh.status().tx;
     if (code == LV_KEY_ESC) {
+        if (c.view == View::Wait)
+            c.queued = false;
         if (c.view == View::Main) {
             if (!c.demo)
                 return false;
@@ -905,6 +1032,9 @@ bool key(Mesh &mesh, uint32_t code)
             prefs.end();
 #endif
             enableCard(false);
+            objects.clear();
+            c.features = 0;
+            c.cached = c.object = false;
             c.drafts.clear();
             c.savedRows.clear();
             c.projects.clear();
@@ -917,8 +1047,14 @@ bool key(Mesh &mesh, uint32_t code)
             choose(mesh);
         break;
     case View::Wait:
-        if (enter && expired())
-            transmit(mesh);
+        if (enter && expired()) {
+            if (c.object && objects.done() && (c.features & wire::Selective) && mesh.status().tx && !mesh.status().locked &&
+                c.keyHash && fingerprint(mesh, c.gateway) == c.keyHash && objects.repair(outbound, true)) {
+                recovery = 1;
+                queueFrame();
+            } else
+                transmit(mesh);
+        }
         break;
     case View::Error:
         if (enter)
@@ -981,6 +1117,10 @@ bool key(Mesh &mesh, uint32_t code)
     case View::Result:
     case View::Review: {
         const bool review = c.view == View::Review;
+        if (!review && c.object && (code == 'r' || code == 'R')) {
+            request(mesh, c.op, c.task, 0, {}, true);
+            break;
+        }
         bool next = false;
         visible(c.body, review ? 106 : c.view == View::Result ? 122 : 158, c.line, next);
         const bool forward = right || code == LV_KEY_DOWN;
@@ -1036,7 +1176,7 @@ void draw(Paint &p)
         const char *status = !c.gateway ? "Setup" : connected() ? "Online" : "No reply";
         p.title("MeshWork", c.demo ? "DEMO / Mac" : "Mac / " + c.preset);
         p.box(5, 39, 310, 47, INK, 5);
-        p.text(13, 44, 114, "GO GATEWAY", 12, AMBER);
+        p.text(13, 44, 114, c.features ? "MW3 GATEWAY" : "GO GATEWAY", 12, AMBER);
         p.text(13, 60, 114, status, 14, AMBER);
         const char *labels[] = {"Review", "Active", "Queue"};
         for (unsigned i = 0; i < 3; i++) {
@@ -1052,9 +1192,9 @@ void draw(Paint &p)
         break;
     }
     case View::Gateway: {
-        p.title("Link and queue", c.preset);
+        p.title("Link and queue", c.demo ? c.preset : (c.features ? "MW3 / " : "MW2 / ") + c.preset);
         p.text(12, 43, 296, "M9  >  Meshtastic  >  Mac", 16);
-        const char *labels[] = {"LoRa TX", "Go gateway", "Pending on M9", "DRE cache"};
+        const char *labels[] = {"LoRa TX", "Go gateway", "Pending on M9", "MW2 cache"};
         const std::string info[] = {c.tx ? "Enabled" : "Off", connected() ? "Online" : "No recent reply",
                                     std::to_string(c.outbox.size()) + " / 5",
                                     c.demo        ? "RAM"
@@ -1119,10 +1259,14 @@ void draw(Paint &p)
         break;
     }
     case View::Wait:
-        p.title("MeshWork", nodeId(c.gateway));
+        p.title("MeshWork", c.object ? "MW3 / " + nodeId(c.gateway) : nodeId(c.gateway));
         p.row(50, 40, false, icons::Network, "Radio", c.delivered ? "Delivered" : c.failed ? "Failed" : "Sent");
         p.row(90, 40, false, icons::Tool, "Gateway", expired() ? "No reply" : recovery ? "Repair" : "Waiting");
-        p.text(12, 157, 296, expired() ? "Retry uses the same request ID." : "Esc leaves this screen.", 14);
+        if (c.object && objects.parts() && !expired())
+            p.text(12, 157, 296,
+                   "MW3  " + std::to_string(objects.done()) + " / " + std::to_string(objects.parts()) + " fragments", 14);
+        else
+            p.text(12, 157, 296, expired() ? "Retry uses the same request ID." : "Esc leaves this screen.", 14);
         p.footer("Back", "", "", expired() ? "Retry" : "Wait");
         break;
     case View::Error:
@@ -1134,7 +1278,9 @@ void draw(Paint &p)
         detail(p);
         break;
     case View::Reader: {
-        p.title(c.op == Activity ? "Activity" : "Task history", STATES[c.taskState]);
+        p.title(c.op == Activity ? "Activity" : "Task history", c.cached   ? "Cached / R Sync"
+                                                                : c.object ? "MW3 / R Sync"
+                                                                           : STATES[c.taskState]);
         if (c.op == Activity && std::count(c.body.begin(), c.body.end(), '\n') < 6 &&
             wrappedPrefix(c.body, 278, 158) == c.body.size()) {
             bool more = false;
@@ -1157,7 +1303,7 @@ void draw(Paint &p)
         break;
     }
     case View::Result: {
-        p.title("Result", c.session.name);
+        p.title("Result", c.cached ? "Cached / R Sync" : c.object ? "MW3 / R Sync" : c.session.name);
         bool more = false;
         auto text = visible(c.body, 122, c.line, more);
         p.box(6, 41, 308, (more || c.line || wrappedPrefix(text, 296, 54) != text.size()) ? 135 : 65, INK, 5);

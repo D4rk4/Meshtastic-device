@@ -16,7 +16,8 @@ hooks = {
     "graphics/common/ViewController.cpp": (
         "    switch (p.decoded.portnum) {",
         """    if (p.decoded.portnum == meshtastic_PortNum_PRIVATE_APP && p.decoded.payload.size >= 3 &&
-        p.decoded.payload.bytes[0] == 'M' && p.decoded.payload.bytes[1] == 'W' && p.decoded.payload.bytes[2] == 2) {
+        p.decoded.payload.bytes[0] == 'M' && p.decoded.payload.bytes[1] == 'W' &&
+        (p.decoded.payload.bytes[2] == 2 || p.decoded.payload.bytes[2] == 3)) {
         flipctl::meshwork::receive(p.from, p.to, p.pki_encrypted, p.decoded.payload.bytes, p.decoded.payload.size);
         return true;
     }
