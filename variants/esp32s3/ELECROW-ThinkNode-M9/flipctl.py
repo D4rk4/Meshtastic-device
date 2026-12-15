@@ -16,7 +16,7 @@ hooks = {
     "graphics/common/ViewController.cpp": (
         "    switch (p.decoded.portnum) {",
         """    if (p.decoded.portnum == meshtastic_PortNum_PRIVATE_APP && p.decoded.payload.size >= 3 &&
-        p.decoded.payload.bytes[0] == 'M' && p.decoded.payload.bytes[1] == 'W' && p.decoded.payload.bytes[2] == 1) {
+        p.decoded.payload.bytes[0] == 'M' && p.decoded.payload.bytes[1] == 'W' && p.decoded.payload.bytes[2] == 2) {
         flipctl::meshwork::receive(p.from, p.to, p.pki_encrypted, p.decoded.payload.bytes, p.decoded.payload.size);
         return true;
     }
@@ -98,7 +98,7 @@ def with_hooks(build_env, node):
                 )
             )
         elif name.endswith("TFTView_320x240.cpp"):
-            code = '#include "FlipCtl.h"\n' + code
+            code = '#include "FlipCtl.h"\n#include "MeshWork.h"\n' + code
         elif name.endswith("I2CKeyboardInputDriver.cpp"):
             code = '#include "FlipCtlInput.h"\n' + code
         return stage(build_env, source, code)

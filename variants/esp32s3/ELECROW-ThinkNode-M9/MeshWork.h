@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 
+class IStorage;
+
 namespace flipctl
 {
 struct Mesh;
@@ -18,6 +20,7 @@ struct Frame {
     size_t size = 0;
 };
 
+void attachStorage(IStorage *storage);
 const Frame *take();
 void delivery(uint32_t from, uint32_t packetId, bool failed);
 void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *bytes, size_t size);

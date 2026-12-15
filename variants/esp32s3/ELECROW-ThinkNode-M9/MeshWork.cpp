@@ -2,6 +2,8 @@
 #include "MeshWork.h"
 #include "FlipCtl.h"
 #include "FlipCtlPaint.h"
+#include "MeshWorkCache.h"
+#include "MeshWorkProtocol.h"
 #include "input/DiacriticRotation.h"
 #include <cstdio>
 #include <vector>
@@ -16,7 +18,13 @@ namespace flipctl::meshwork
 {
 namespace
 {
-constexpr size_t HEADER = 18, MAX_TEXT = 160;
+constexpr size_t HEADER = wire::HEADER, MAX_TEXT = wire::BLOCK;
+wire::Codec codec;
+wire::Card card;
+IStorage *volume = nullptr;
+Frame outbound;
+bool cardEnabled = false;
+uint8_t recovery = 0;
 constexpr uint32_t TIMEOUT_MS = 45000;
 enum Op : uint8_t {
     Spaces = 1,
@@ -196,6 +204,9 @@ void transmit(Mesh &mesh)
         return fail("Check TX and gateway key");
     c.frame.packetId = randomId();
     c.frame.destination = c.gateway;
+    recovery = 0;
+    if (!codec.encode(c.frame, outbound))
+        return fail("Cannot encode MW2");
     c.started = lv_tick_get();
     c.delivered = c.failed = false;
     c.queued = true;
@@ -211,7 +222,7 @@ void request(Mesh &mesh, Op op, uint32_t id = 0, uint8_t page = 0, const std::st
     auto p = c.frame.bytes;
     p[0] = 'M';
     p[1] = 'W';
-    p[2] = 1;
+    p[2] = wire::VERSION;
     p[3] = op;
     write32(p + 4, randomId());
     write32(p + 8, randomId());
@@ -563,7 +574,7 @@ const Frame *take()
     if (c.demo || !c.queued)
         return nullptr;
     c.queued = false;
-    return &c.frame;
+    return &outbound;
 }
 
 void delivery(uint32_t from, uint32_t id, bool failed)
@@ -577,12 +588,38 @@ void delivery(uint32_t from, uint32_t id, bool failed)
         c.delivered = true;
 }
 
-void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *p, size_t size)
+void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *packet, size_t wireSize)
 {
-    if (c.demo || c.view != View::Wait || !encrypted || from != c.gateway || to != c.own || size < HEADER ||
-        size > HEADER + MAX_TEXT || memcmp(p, "MW\1", 3) || (p[3] != (c.op | 128) && p[3] != 255) ||
-        memcmp(p + 4, c.frame.bytes + 4, 8) || p[16] != c.frame.bytes[16])
+    if (c.demo || c.view != View::Wait || !encrypted || from != c.gateway || to != c.own || wireSize < HEADER + 1 ||
+        wireSize > wire::MAX_PACKET || memcmp(packet + 4, c.frame.bytes + 4, 8) || packet[16] != c.frame.bytes[16])
         return;
+    if (packet[HEADER] == wire::MISS) {
+        if (packet[3] != c.op || (recovery & 1))
+            return;
+    } else if (packet[3] != (c.op | 128) && packet[3] != 255)
+        return;
+    Frame plain{};
+    auto result = codec.decode(packet, wireSize, plain);
+    if (result == wire::Result::Invalid)
+        return;
+    if (result != wire::Result::Complete) {
+        const uint8_t direction = result == wire::Result::Missing ? 2 : 1;
+        if (recovery & direction)
+            return;
+        recovery |= direction;
+        if (result == wire::Result::Missing)
+            outbound = plain;
+        else if (!codec.encode(c.frame, outbound, true))
+            return;
+        outbound.packetId = c.frame.packetId = randomId();
+        outbound.destination = c.gateway;
+        c.delivered = c.failed = false;
+        c.queued = true;
+        c.started = lv_tick_get();
+        return;
+    }
+    auto p = plain.bytes;
+    auto size = plain.size;
     const uint32_t id = read32(p + 12);
     const uint8_t state = p[17] & 127;
     if (state >= std::size(STATES))
@@ -658,11 +695,58 @@ void receive(uint32_t from, uint32_t to, bool encrypted, const uint8_t *p, size_
             selectTask();
         }
     }
+    codec.accept(plain, packet);
     c.lastSeen = lv_tick_get();
     c.online = true;
     c.state = state;
     c.page = p[16];
     c.more = (p[17] & 128) != 0;
+}
+
+void attachStorage(IStorage *storage)
+{
+    if (storage != volume) {
+        card.clear();
+        cardEnabled = false;
+        volume = storage;
+    }
+}
+
+static bool enableCard(bool enable)
+{
+    card.clear();
+    codec.reset();
+    cardEnabled = false;
+#if defined(ARDUINO_ARCH_ESP32) || defined(ESP32) || defined(ARCH_ESP32)
+    Preferences prefs;
+    if (!prefs.begin("meshwork", false))
+        return false;
+    if (!enable) {
+        if (prefs.isKey("rx-key"))
+            return prefs.remove("rx-key");
+        return true;
+    }
+    if (!volume || (!volume->exists("/mw2") && !volume->mkdir("/mw2")))
+        return false;
+    uint8_t key[32]{};
+    if (prefs.getBytesLength("rx-key") == 0) {
+        esp_fill_random(key, sizeof(key));
+        if (prefs.putBytes("rx-key", key, sizeof(key)) != sizeof(key)) {
+            clean(key);
+            return false;
+        }
+    } else if (prefs.getBytes("rx-key", key, sizeof(key)) != sizeof(key)) {
+        clean(key);
+        return false;
+    }
+    card.bind(volume, key, c.own, c.gateway, c.keyHash, esp_fill_random);
+    clean(key);
+    codec.reset(&card);
+    cardEnabled = true;
+    return true;
+#else
+    return !enable;
+#endif
 }
 
 void open(Mesh &mesh)
@@ -679,7 +763,10 @@ void open(Mesh &mesh)
             const auto saved = prefs.getULong64("gateway", 0);
             c.gateway = saved >> 32;
             c.keyHash = uint32_t(saved);
+            const bool restore = prefs.isKey("rx-key");
             prefs.end();
+            if (restore && c.gateway)
+                enableCard(true);
         }
 #endif
     }
@@ -756,6 +843,11 @@ bool key(Mesh &mesh, uint32_t code)
         }
         break;
     case View::Gateway:
+        if (!c.demo && (code == 's' || code == 'S')) {
+            if (!enableCard(!cardEnabled))
+                fail("Check SD and cache settings");
+            break;
+        }
         move(code, 3);
         if (enter) {
             if (c.index == 0)
@@ -812,6 +904,7 @@ bool key(Mesh &mesh, uint32_t code)
             }
             prefs.end();
 #endif
+            enableCard(false);
             c.drafts.clear();
             c.savedRows.clear();
             c.projects.clear();
@@ -961,9 +1054,12 @@ void draw(Paint &p)
     case View::Gateway: {
         p.title("Link and queue", c.preset);
         p.text(12, 43, 296, "M9  >  Meshtastic  >  Mac", 16);
-        const char *labels[] = {"LoRa TX", "Go gateway", "Pending on M9", "Storage"};
+        const char *labels[] = {"LoRa TX", "Go gateway", "Pending on M9", "DRE cache"};
         const std::string info[] = {c.tx ? "Enabled" : "Off", connected() ? "Online" : "No recent reply",
-                                    std::to_string(c.outbox.size()) + " / 5", "RAM"};
+                                    std::to_string(c.outbox.size()) + " / 5",
+                                    c.demo        ? "RAM"
+                                    : cardEnabled ? (card.verified ? "SD verified" : "SD enabled")
+                                                  : "RAM"};
         for (unsigned i = 0; i < 4; i++) {
             if (!(i % 2))
                 p.box(6, 66 + 20 * i, 308, 20, SHADE);
@@ -973,7 +1069,7 @@ void draw(Paint &p)
         const char *choices[] = {"Sync overview", "Open queue",
                                  c.demo ? (c.online ? "Go offline" : "Reconnect") : "Change gateway"};
         p.row(157, 40, true, icons::Network, choices[c.index], c.demo ? "Demo" : nodeId(c.gateway));
-        p.footer("Back", "Up", "Down", "Select");
+        p.footer("Back", "Up / Dn", c.demo ? "" : "S SD", "Select");
         break;
     }
     case View::Outbox:
@@ -1025,7 +1121,7 @@ void draw(Paint &p)
     case View::Wait:
         p.title("MeshWork", nodeId(c.gateway));
         p.row(50, 40, false, icons::Network, "Radio", c.delivered ? "Delivered" : c.failed ? "Failed" : "Sent");
-        p.row(90, 40, false, icons::Tool, "Gateway", expired() ? "No reply" : "Waiting");
+        p.row(90, 40, false, icons::Tool, "Gateway", expired() ? "No reply" : recovery ? "Repair" : "Waiting");
         p.text(12, 157, 296, expired() ? "Retry uses the same request ID." : "Esc leaves this screen.", 14);
         p.footer("Back", "", "", expired() ? "Retry" : "Wait");
         break;
