@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FlipCtlIcons.h"
 #include "generated/ui_320x240/fonts.h"
 #include <algorithm>
 #include <cstring>
@@ -82,15 +83,14 @@ inline std::string fit(std::string s, int width, int size)
     return s.substr(0, start) + "...";
 }
 
-enum class Icon { Chat, Node, Channel, Lock, OpenLock, Key, Map, Settings, Tool, Check, Clock, Mail, Pin, Screen };
-
 class Paint
 {
     lv_layer_t *layer;
     lv_area_t origin;
+    IconAnimation &animation;
 
   public:
-    explicit Paint(lv_event_t *event) : layer(lv_event_get_layer(event))
+    Paint(lv_event_t *event, IconAnimation &motion) : layer(lv_event_get_layer(event)), animation(motion)
     {
         lv_obj_get_coords(lv_event_get_target_obj(event), &origin);
     }
@@ -133,92 +133,25 @@ class Paint
         text(end - w, y, w, s, size, color, LV_TEXT_ALIGN_RIGHT);
     }
 
-    void icon(Icon kind, int x, int y)
+    void icon(Icon strip, int x, int y, bool selected = false, uint32_t color = INK)
     {
-        // Original 14-pixel glyphs. Each run is a single draw operation.
-        auto bar = [&](int dx, int dy, int w, int h) { box(x + dx, y + dy, w, h); };
-        switch (kind) {
-        case Icon::Chat:
-            box(x, y, 14, 11, INK, 3, 1);
-            bar(3, 10, 2, 3);
-            bar(5, 10, 1, 2);
-            bar(3, 3, 8, 1);
-            bar(3, 6, 5, 1);
-            break;
-        case Icon::Node:
-            box(x + 5, y + 4, 4, 4, INK, 2);
-            bar(6, 8, 2, 6);
-            for (int i = 0; i < 2; ++i) {
-                bar(i * 3, 3 + i, 1, 6 - 2 * i);
-                bar(13 - i * 3, 3 + i, 1, 6 - 2 * i);
-                bar(1 + i * 10, 1, 2, 2);
-                bar(1 + i * 10, 9, 2, 2);
-            }
-            break;
-        case Icon::Channel:
-            bar(4, 0, 1, 14);
-            bar(9, 0, 1, 14);
-            bar(1, 4, 12, 1);
-            bar(1, 9, 12, 1);
-            break;
-        case Icon::Lock:
-        case Icon::OpenLock:
-            box(x + 1, y + 6, 12, 8, INK, 2, 1);
-            bar(6, 8, 2, 3);
-            bar(3, 2, 2, 5);
-            bar(4, 0, 6, 2);
-            bar(9, 2, 2, kind == Icon::Lock ? 5 : 2);
-            break;
-        case Icon::Key:
-            box(x, y + 3, 8, 8, INK, 4, 2);
-            bar(7, 6, 7, 2);
-            bar(12, 7, 2, 4);
-            bar(9, 7, 1, 3);
-            break;
-        case Icon::Map:
-            for (int i = 0; i < 3; ++i)
-                box(x + i * 4, y + (i % 2 ? 0 : 2), 5, 11, INK, 0, 1);
-            break;
-        case Icon::Settings:
-            for (int i = 0; i < 3; ++i) {
-                bar(0, i * 5 + 2, 14, 1);
-                bar(i == 1 ? 9 : 3, i * 5 + 1, 3, 3);
-            }
-            break;
-        case Icon::Check:
-            for (int i = 0; i < 4; ++i)
-                bar(1 + i, 6 + i, 2, 2);
-            for (int i = 0; i < 8; ++i)
-                bar(5 + i, 10 - i, 2, 2);
-            break;
-        case Icon::Clock:
-            box(x, y, 14, 14, INK, 7, 1);
-            bar(6, 3, 1, 5);
-            bar(6, 7, 4, 1);
-            break;
-        case Icon::Mail:
-            box(x, y + 1, 14, 11, INK, 1, 1);
-            for (int i = 0; i < 3; ++i) {
-                bar(1 + i * 2, 3 + i, 2, 1);
-                bar(11 - i * 2, 3 + i, 2, 1);
-            }
-            break;
-        case Icon::Pin:
-            box(x + 2, y, 10, 10, INK, 5, 2);
-            bar(5, 9, 4, 2);
-            bar(6, 11, 2, 2);
-            break;
-        case Icon::Screen:
-            box(x, y + 1, 14, 10, INK, 2, 1);
-            bar(4, 12, 6, 1);
-            break;
-        case Icon::Tool:
-            for (int i = 0; i < 11; ++i) {
-                bar(1 + i, 1 + i, 2, 2);
-                bar(11 - i, 1 + i, 2, 2);
-            }
-            break;
+        if (strip.empty())
+            return;
+        const bool animate = selected && strip.size() > 1;
+        const auto &frame = strip[animate ? animation.frame % strip.size() : 0];
+        const int left = origin.x1 + x;
+        const int top = origin.y1 + y;
+        const lv_area_t area{left, top, left + static_cast<int>(frame.header.w) - 1, top + static_cast<int>(frame.header.h) - 1};
+        if (animate) {
+            animation.area = area;
+            animation.count = strip.size();
         }
+        lv_draw_image_dsc_t d;
+        lv_draw_image_dsc_init(&d);
+        d.src = &frame;
+        d.recolor = lv_color_hex(color);
+        d.recolor_opa = LV_OPA_COVER;
+        lv_draw_image(layer, &d, &area);
     }
 
     void title(const std::string &name, const std::string &extra)
@@ -239,7 +172,8 @@ class Paint
         } else {
             box(9, y + h - 1, 302, 1, LINE);
         }
-        icon(symbol, 11, y + (h - 14) / 2);
+        icon(symbol, 11 + (14 - static_cast<int>(symbol.front().header.w)) / 2,
+             y + (h - static_cast<int>(symbol.front().header.h)) / 2, selected);
         const int w = std::min(measure(value.c_str(), 12), 111);
         const int top = y + (sub.empty() ? (h - 17) / 2 : 1);
         text(33, top, 258 - w, name, sub.empty() ? 16 : 14);

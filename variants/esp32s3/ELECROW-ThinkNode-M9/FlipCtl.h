@@ -53,6 +53,7 @@ struct Status {
     bool tx;
     bool locked;
     bool restored;
+    bool charging = false;
 };
 
 struct Mesh {

@@ -29,7 +29,8 @@ if (screensInitialised) {
                         v.db.module_config.external_notification.alert_message_buzzer,
                     radio.tx_enabled,
                     ui.settings_lock,
-                    v.messagesRestored};
+                    v.messagesRestored,
+                    lv_obj_get_style_bg_image_src(objects.battery_image, LV_PART_MAIN) == &img_battery_bolt_image};
         }
 
         Panel panel() const override

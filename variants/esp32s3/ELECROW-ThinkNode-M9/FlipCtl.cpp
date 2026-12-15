@@ -27,7 +27,10 @@ const char *const FILTERS[] = {"All nodes", "Online", "Direct", "Has position", 
 const char *const TOOLS[] = {"Mesh detector", "Signal scanner", "Trace route", "Neighbors", "Statistics", "Packet log"};
 const char *const SETTINGS[] = {"Tools", "Brightness", "Screen timeout", "Message alert", "Device role", "All settings"};
 const char *const MENU[] = {"Chats", "Nodes", "Channels", "Map", "Settings"};
-constexpr Icon ICONS[] = {Icon::Chat, Icon::Node, Icon::Channel, Icon::Map, Icon::Settings};
+constexpr Icon ICONS[] = {icons::Chat, icons::Network, icons::Channel, icons::Map, icons::Settings};
+constexpr Icon TOOL_ICONS[] = {icons::Detector, icons::Scanner, icons::Network, icons::Node, icons::Statistics, icons::Log};
+constexpr Icon SETTINGS_ICONS[] = {icons::Tool, icons::Screen, icons::Power, icons::Alert, icons::Role, icons::Settings};
+constexpr Icon FILTER_ICONS[] = {icons::Network, icons::Channel, icons::Node, icons::Map, icons::Key};
 constexpr Action SETTINGS_ACTIONS[] = {Action::Settings, Action::Brightness, Action::Timeout,
                                        Action::Alert,    Action::Role,       Action::Settings};
 constexpr Action TOOL_ACTIONS[] = {Action::Detector, Action::Scanner,    Action::Route,
@@ -121,6 +124,7 @@ struct Cursor {
 class Screen
 {
     Mesh &mesh;
+    IconAnimation animation;
     lv_obj_t *root = nullptr;
     Cursor cursor;
     std::array<Cursor, 8> stack{};
@@ -627,7 +631,7 @@ class Screen
                 root,
                 [](lv_event_t *event) {
                     auto *self = static_cast<Screen *>(lv_event_get_user_data(event));
-                    Paint paint(event);
+                    Paint paint(event, self->animation);
                     self->draw(paint);
                 },
                 LV_EVENT_DRAW_MAIN, this);
@@ -682,6 +686,12 @@ class Screen
             notice = nullptr;
             lv_obj_invalidate(root);
         }
+        if (returning || changed) {
+            animation = {};
+            animation.lastTick = lv_tick_get();
+        } else if (panel == Panel::Home) {
+            animation.advance(root);
+        }
         if (returning || changed || lv_tick_elaps(lastUpdate) >= 1000)
             refresh();
     }
@@ -709,15 +719,17 @@ void Screen::draw(Paint &p)
     const auto s = mesh.status();
     if (mesh.panel() == Panel::Tool) {
         p.box(0, 0, WIDTH, 24);
-        p.text(5, 3, 224, cursor.page == Page::Detail ? "Trace route" : TOOLS[std::min(cursor.index, 5U)], 16, AMBER);
+        const unsigned tool = cursor.page == Page::Detail ? 2 : std::min(cursor.index, 5U);
+        p.icon(TOOL_ICONS[tool], 6, 5, false, AMBER);
+        p.text(26, 3, 204, TOOLS[tool], 16, AMBER);
         p.right(314, 5, 82, "Back", 12, AMBER);
         return;
     }
     if (cursor.page != Page::Map)
         p.box(0, 0, WIDTH, HEIGHT, AMBER);
     p.box(0, 0, WIDTH, 16);
-    for (int i = 0; i < 4; ++i)
-        p.box(4 + i * 3, 11 - 2 * i, 2, 2 + i * 2, s.tx ? AMBER : LINE);
+    for (int i = 0; i < 5; ++i)
+        p.box(4 + i * 2, 8 - i, 1, 3 + i, s.tx ? AMBER : LINE);
     p.text(19, 0, 78, value(s.region), 12, AMBER);
     p.text(99, 0, 43, s.tx ? (s.gps ? "GPS" : "") : "RX", 12, AMBER);
     char clock[12] = "--:--";
@@ -730,10 +742,13 @@ void Screen::draw(Paint &p)
     p.text(139, 0, 42, clock, 12, AMBER, LV_TEXT_ALIGN_CENTER);
     p.right(247, 0, 62, format("MSG %u", s.unread), 12, AMBER);
     p.right(294, 0, 45, value(s.battery), 12, AMBER);
-    p.box(299, 3, 16, 10, AMBER, 1, 1);
-    p.box(315, 6, 2, 4, AMBER);
+    p.icon(icons::Battery, 302, 3, false, AMBER);
     if (s.battery && s.battery[0] >= '0' && s.battery[0] <= '9')
-        p.box(301, 5, std::clamp(atoi(s.battery), 0, 100) * 12 / 100, 6, AMBER);
+        p.box(304, 5, (std::clamp(atoi(s.battery), 0, 100) + 5) / 10, 5, AMBER);
+    if (s.charging) {
+        p.icon(icons::BoltOutline, 302, 3);
+        p.icon(icons::Bolt, 302, 3, false, AMBER);
+    }
     switch (cursor.page) {
     case Page::Home:
         dashboard(p, s);
@@ -865,13 +880,13 @@ void Screen::list(Paint &p, const Status &s)
         case Page::Nodes: {
             const auto *node = find(ids[i]);
             if (node)
-                p.row(y, height, selected, Icon::Node, shortName(*node) + "   " + node->user.long_name,
+                p.row(y, height, selected, icons::Node, shortName(*node) + "   " + node->user.long_name,
                       node->rssi ? format("%d dBm", node->rssi) : "",
                       distance(find(s.own), *node) + "  /  " + hops(node->hopsAway) + "  /  " + age(s.now, node->lastHeard));
             break;
         }
         case Page::Filters:
-            p.row(y, height, selected, i == static_cast<unsigned>(filter) ? Icon::Check : Icon::Node, FILTERS[i],
+            p.row(y, height, selected, i == static_cast<unsigned>(filter) ? Icon{icons::Check} : FILTER_ICONS[i], FILTERS[i],
                   i == static_cast<unsigned>(filter) ? "On" : "");
             break;
         case Page::Chats:
@@ -879,10 +894,10 @@ void Screen::list(Paint &p, const Status &s)
             const uint32_t id = page == Page::Chats ? mesh.chatAt(i) : channelAt(i);
             if (page == Page::Channels) {
                 const auto key = mesh.channelKey(id);
-                const Icon icon = key == ChannelKey::None      ? Icon::OpenLock
-                                  : key == ChannelKey::Default ? Icon::Key
-                                  : key == ChannelKey::Custom  ? Icon::Lock
-                                                               : Icon::Channel;
+                const Icon icon = key == ChannelKey::None      ? icons::OpenLock
+                                  : key == ChannelKey::Default ? icons::Key
+                                  : key == ChannelKey::Custom  ? icons::Lock
+                                                               : icons::Channel;
                 const char *label = key == ChannelKey::None      ? "No key"
                                     : key == ChannelKey::Default ? "Default key"
                                     : key == ChannelKey::Custom  ? "Custom key"
@@ -894,15 +909,14 @@ void Screen::list(Paint &p, const Status &s)
             std::string last = "No messages";
             if (history && history->size())
                 last = history->at(history->size() - 1).text.c_str();
-            p.row(y, height, selected, id < CHANNELS ? Icon::Channel : Icon::Chat, name(id),
+            p.row(y, height, selected, id < CHANNELS ? icons::Channel : icons::Chat, name(id),
                   id < CHANNELS ? format("CH %u", id) : "Direct", last);
             break;
         }
         case Page::Quick:
-            p.row(y, height, selected, Icon::Chat, value(mesh.reply(i)));
+            p.row(y, height, selected, icons::Chat, value(mesh.reply(i)));
             break;
         case Page::Settings: {
-            const Icon icons[] = {Icon::Tool, Icon::Screen, Icon::Clock, Icon::Mail, Icon::Node, Icon::Settings};
             std::string current;
             switch (i) {
             case 0:
@@ -924,11 +938,11 @@ void Screen::list(Paint &p, const Status &s)
                 current = "MUI";
                 break;
             }
-            p.row(y, height, selected, icons[i], SETTINGS[i], current);
+            p.row(y, height, selected, SETTINGS_ICONS[i], SETTINGS[i], current);
             break;
         }
         case Page::Tools:
-            p.row(y, height, selected, Icon::Tool, TOOLS[i]);
+            p.row(y, height, selected, TOOL_ICONS[i], TOOLS[i]);
             break;
         default:
             break;
@@ -949,7 +963,7 @@ void Screen::detail(Paint &p, const Status &s)
     const auto *node = find(selectedNode);
     p.title("Node details", node ? age(s.now, node->lastHeard) : "");
     if (node) {
-        p.icon(Icon::Node, 11, 47);
+        p.icon(icons::Node, 11, 47);
         p.text(33, 41, 90, shortName(*node), 20);
         p.right(312, 44, 185, value(node->user.long_name), 14);
         const char *labels[] = {"Distance", "Route", "RSSI", "SNR", "Battery", "Channel"};
